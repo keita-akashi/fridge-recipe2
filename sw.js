@@ -1,7 +1,9 @@
 // 冷蔵庫レシピ Service Worker
 // アプリ本体だけをキャッシュし、Gemini APIへの通信はキャッシュしません。
-// 更新を配信するときは VERSION を変えてください。
-const VERSION = 'v1.2.0';
+// ネットにつながっているときは常にサーバーの最新ファイルを使い（ネットワーク優先）、
+// オフラインのときだけ保存しておいたファイルで起動します。
+// そのため、GitHubのファイルを上書きすれば、次に開いたときから新しい版になります。
+const VERSION = 'v1.2.1';
 const CACHE = 'fridge-recipe-' + VERSION;
 const FILES = [
   './',
@@ -15,7 +17,12 @@ const FILES = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  // ブラウザやGitHub側のキャッシュを通さず、必ず最新を取りに行く
+  e.waitUntil(
+    caches.open(CACHE)
+      .then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' }))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (e) => {
@@ -26,18 +33,18 @@ self.addEventListener('activate', (e) => {
   );
 });
 
-// 同じサイトのファイル：キャッシュを先に返しつつ裏で更新（stale-while-revalidate）
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
-  e.respondWith(
-    caches.open(CACHE).then(async (cache) => {
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    try {
+      const res = await fetch(e.request, { cache: 'no-cache' });
+      if (res.ok) cache.put(e.request, res.clone());
+      return res;
+    } catch {
       const cached = await cache.match(e.request, { ignoreSearch: true });
-      const fresh = fetch(e.request).then((res) => {
-        if (res.ok) cache.put(e.request, res.clone());
-        return res;
-      }).catch(() => cached);
-      return cached || fresh;
-    })
-  );
+      return cached || (e.request.mode === 'navigate' ? cache.match('./index.html') : Response.error());
+    }
+  })());
 });
