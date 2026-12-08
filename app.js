@@ -1,0 +1,769 @@
+/* 冷蔵庫レシピ — app.js
+ * データはすべて localStorage（このブラウザ内）に保存します。
+ * AIは各利用者が入力した Gemini APIキーで直接呼び出します。
+ */
+(() => {
+'use strict';
+
+// ---------- 定数 ----------
+const API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const DEFAULT_MODELS = ['gemini-flash-latest', 'gemini-flash-lite-latest'];
+const SEASONING_PRESETS = [
+  ['塩', 1], ['こしょう', 1], ['砂糖', 1], ['しょうゆ', 1], ['みりん', 1], ['酒', 1], ['酢', 1], ['みそ', 1],
+  ['サラダ油', 1], ['ごま油', 1], ['オリーブオイル', 0], ['バター', 0], ['マヨネーズ', 1], ['ケチャップ', 1],
+  ['ウスターソース', 0], ['中濃ソース', 0], ['めんつゆ', 0], ['ポン酢', 0], ['和風だしの素', 0], ['鶏がらスープの素', 0],
+  ['コンソメ', 0], ['オイスターソース', 0], ['豆板醤', 0], ['片栗粉', 0], ['小麦粉', 0], ['パン粉', 0],
+  ['にんにく（チューブ）', 0], ['しょうが（チューブ）', 0], ['白ごま', 0], ['カレー粉', 0], ['一味・七味', 0], ['顆粒和風だし', 0]
+];
+const K = { settings: 'rf.settings', seas: 'rf.seasonings', pantry: 'rf.pantry', hist: 'rf.history', session: 'rf.session', cache: 'rf.recipeCache' };
+
+// ---------- 保存 ----------
+const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { toast('保存できませんでした（ブラウザの容量不足の可能性）'); } };
+
+const settings = Object.assign({ apiKey: '', model: DEFAULT_MODELS[0], adults: 2, kids: 0, avoidDays: 14, avoidOn: true, fTime: '', fDiff: '' }, load(K.settings, {}));
+let seasonings = load(K.seas, null) || SEASONING_PRESETS.map(([name, have]) => ({ name, have: !!have, custom: false }));
+const pantry = Object.assign({ must: [], opt: [] }, load(K.pantry, {}));
+let hist = load(K.hist, []);
+let session = load(K.session, null);
+let recipeCache = load(K.cache, {});
+
+const saveSettings = () => save(K.settings, settings);
+const saveSeas = () => save(K.seas, seasonings);
+const savePantry = () => save(K.pantry, pantry);
+const saveHist = () => save(K.hist, hist);
+
+// ---------- ユーティリティ ----------
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseYmd = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const servingsOf = () => settings.adults + settings.kids * 0.5;
+const fmtNum = (n) => (Math.round(n * 10) / 10).toString();
+
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+}
+
+function splitItems(text) {
+  return text
+    .replace(/([一-龠々ァ-ヶー])と(?=[一-龠々ァ-ヶー])/g, '$1、')
+    .replace(/(です|でした|あります|ある)$/g, '')
+    .split(/[、,，。・\s\/／]+|それから|あと(?=\S)/)
+    .map((s) => s.trim())
+    .filter((s) => s && s.length <= 30);
+}
+
+// ---------- 画面切り替え ----------
+function showView(name) {
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
+  $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === name));
+  if (name === 'calendar') renderCalendar();
+  window.scrollTo(0, 0);
+}
+$$('.tab').forEach((t) => t.addEventListener('click', () => showView(t.dataset.view)));
+document.addEventListener('click', (e) => {
+  const g = e.target.closest('[data-goto]');
+  if (g) showView(g.dataset.goto);
+});
+
+function renderHeader() {
+  const s = servingsOf();
+  $('#servingSummary').textContent = settings.kids ? `${fmtNum(s)}人前（大人${settings.adults}・子ども${settings.kids}）` : `${fmtNum(s)}人前`;
+  $('#onboard').hidden = !!settings.apiKey;
+}
+
+// ---------- 食材 ----------
+function renderPantry() {
+  for (const kind of ['must', 'opt']) {
+    const ul = kind === 'must' ? $('#chipsMust') : $('#chipsOpt');
+    ul.innerHTML = pantry[kind].map((n, i) =>
+      `<li class="chip"><button class="nm" data-move="${kind}" data-i="${i}" title="もう一方に移す">${esc(n)}</button><button class="x" data-del="${kind}" data-i="${i}" aria-label="${esc(n)}を削除">×</button></li>`
+    ).join('');
+  }
+}
+function addItems(kind, text) {
+  const items = splitItems(text);
+  let added = 0;
+  for (const it of items) {
+    if (pantry.must.includes(it) || pantry.opt.includes(it)) continue;
+    pantry[kind].push(it);
+    added++;
+  }
+  savePantry();
+  renderPantry();
+  return added;
+}
+$$('[data-add]').forEach((b) => b.addEventListener('click', () => {
+  const kind = b.dataset.add;
+  const inp = kind === 'must' ? $('#inMust') : $('#inOpt');
+  if (!inp.value.trim()) { inp.focus(); return; }
+  addItems(kind, inp.value);
+  inp.value = '';
+  inp.focus();
+}));
+[['#inMust', 'must'], ['#inOpt', 'opt']].forEach(([sel, kind]) => {
+  $(sel).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $(`[data-add="${kind}"]`).click(); }
+  });
+});
+document.addEventListener('click', (e) => {
+  const mv = e.target.closest('[data-move]');
+  if (mv) {
+    const from = mv.dataset.move, to = from === 'must' ? 'opt' : 'must';
+    const [it] = pantry[from].splice(+mv.dataset.i, 1);
+    pantry[to].push(it);
+    savePantry(); renderPantry();
+    return;
+  }
+  const del = e.target.closest('[data-del]');
+  if (del) {
+    pantry[del.dataset.del].splice(+del.dataset.i, 1);
+    savePantry(); renderPantry();
+  }
+});
+
+// ---------- 音声入力 ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+if (SR) {
+  $$('[data-mic]').forEach((b) => {
+    b.hidden = false;
+    b.addEventListener('click', () => startVoice(b));
+  });
+}
+function startVoice(btn) {
+  if (rec) { rec.stop(); return; }
+  const kind = btn.dataset.mic;
+  rec = new SR();
+  rec.lang = 'ja-JP';
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+  btn.classList.add('on');
+  $('#listening').hidden = false;
+  rec.onresult = (e) => {
+    const text = [...e.results].map((r) => r[0].transcript).join('、');
+    const n = addItems(kind, text);
+    toast(n ? `「${text}」から${n}件追加しました` : `「${text}」：追加できる食材がありませんでした`);
+  };
+  rec.onerror = (e) => {
+    const m = { 'not-allowed': 'マイクの使用が許可されていません', 'no-speech': '声が聞き取れませんでした', network: '音声認識にはネット接続が必要です' }[e.error];
+    toast(m || '音声入力でエラーが起きました');
+  };
+  rec.onend = () => { btn.classList.remove('on'); $('#listening').hidden = true; rec = null; };
+  try { rec.start(); } catch { rec.onend(); }
+}
+
+// ---------- 調味料 ----------
+function renderSeas() {
+  $('#chipsSeas').innerHTML = seasonings.map((s, i) =>
+    `<li class="chip ${s.have ? 'have' : ''} ${s.custom ? 'custom' : ''}"><button class="nm" data-seas="${i}" aria-pressed="${s.have}">${esc(s.name)}</button>${s.custom ? `<button class="x" data-seasdel="${i}" aria-label="${esc(s.name)}を削除">×</button>` : ''}</li>`
+  ).join('');
+}
+$('#chipsSeas').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-seas]');
+  if (b) { const s = seasonings[+b.dataset.seas]; s.have = !s.have; saveSeas(); renderSeas(); return; }
+  const d = e.target.closest('[data-seasdel]');
+  if (d) { seasonings.splice(+d.dataset.seasdel, 1); saveSeas(); renderSeas(); }
+});
+function addSeas() {
+  const inp = $('#inSeas');
+  for (const name of splitItems(inp.value)) {
+    const ex = seasonings.find((s) => s.name === name);
+    if (ex) ex.have = true; else seasonings.push({ name, have: true, custom: true });
+  }
+  inp.value = '';
+  saveSeas(); renderSeas();
+}
+$('#addSeas').addEventListener('click', addSeas);
+$('#inSeas').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addSeas(); } });
+
+// ---------- 人数・条件 ----------
+function renderSettings() {
+  $('#adults').textContent = settings.adults;
+  $('#kids').textContent = settings.kids;
+  $('#avoidDays').value = String(settings.avoidDays);
+  $('#fAvoid').checked = settings.avoidOn;
+  $('#fTime').value = settings.fTime;
+  $('#fDiff').value = settings.fDiff;
+  $('#fAvoid').nextElementSibling.textContent = `マンネリ防止：直近${settings.avoidDays}日間に作った料理を候補から外す`;
+  $('#apiKey').value = settings.apiKey;
+  fillModelSelect(settings.modelList || DEFAULT_MODELS);
+  renderHeader();
+}
+$$('[data-step]').forEach((b) => b.addEventListener('click', () => {
+  const k = b.dataset.step, min = k === 'adults' ? 0 : 0;
+  settings[k] = Math.max(min, Math.min(12, settings[k] + Number(b.dataset.d)));
+  if (settings.adults + settings.kids === 0) settings[k] = 1;
+  saveSettings(); renderSettings();
+}));
+$('#avoidDays').addEventListener('change', (e) => { settings.avoidDays = Number(e.target.value); saveSettings(); renderSettings(); });
+$('#fAvoid').addEventListener('change', (e) => { settings.avoidOn = e.target.checked; saveSettings(); });
+$('#fTime').addEventListener('change', (e) => { settings.fTime = e.target.value; saveSettings(); });
+$('#fDiff').addEventListener('change', (e) => { settings.fDiff = e.target.value; saveSettings(); });
+
+// ---------- APIキー・モデル ----------
+function fillModelSelect(list) {
+  const sel = $('#model');
+  const all = [...new Set([settings.model, ...list])].filter(Boolean);
+  sel.innerHTML = all.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  sel.value = settings.model;
+}
+$('#toggleKey').addEventListener('click', (e) => {
+  const i = $('#apiKey');
+  i.type = i.type === 'password' ? 'text' : 'password';
+  e.currentTarget.textContent = i.type === 'password' ? '表示' : '隠す';
+});
+$('#model').addEventListener('change', (e) => { settings.model = e.target.value; saveSettings(); });
+$('#saveKey').addEventListener('click', () => {
+  settings.apiKey = $('#apiKey').value.trim();
+  settings.model = $('#model').value;
+  saveSettings(); renderHeader();
+  setApiStatus(settings.apiKey ? '保存しました。「接続テスト」で確認できます。' : 'APIキーを削除しました。', true);
+});
+function setApiStatus(msg, ok) {
+  const s = $('#apiStatus');
+  s.textContent = msg;
+  s.className = 'status ' + (ok ? 'ok' : 'ng');
+}
+$('#loadModels').addEventListener('click', async (e) => {
+  const key = $('#apiKey').value.trim();
+  if (!key) { setApiStatus('先にAPIキーを入力してください。', false); return; }
+  const btn = e.currentTarget; btn.disabled = true;
+  try {
+    const res = await fetch(`${API_BASE}/models?pageSize=200`, { headers: { 'x-goog-api-key': key } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw apiError(res.status, data);
+    const list = (data.models || [])
+      .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map((m) => m.name.replace(/^models\//, ''))
+      .filter((n) => /^gemini/.test(n) && !/(embed|image|tts|audio|live|vision|robotics|computer)/i.test(n));
+    settings.modelList = [...new Set([...DEFAULT_MODELS, ...list])];
+    saveSettings(); fillModelSelect(settings.modelList);
+    setApiStatus(`${list.length}個のモデルが使えます。迷ったら「gemini-flash-latest」がおすすめです。`, true);
+  } catch (err) { setApiStatus(err.message, false); }
+  btn.disabled = false;
+});
+$('#testKey').addEventListener('click', async (e) => {
+  const key = $('#apiKey').value.trim();
+  if (!key) { setApiStatus('APIキーを入力してください。', false); return; }
+  const btn = e.currentTarget; btn.disabled = true;
+  setApiStatus('確認中…', true);
+  try {
+    const out = await callGemini('「OK」とだけ返してください。', null, { key, model: $('#model').value, json: false });
+    setApiStatus(`接続できました（${$('#model').value}）：${String(out).slice(0, 20)}`, true);
+  } catch (err) { setApiStatus(err.message, false); }
+  btn.disabled = false;
+});
+
+// ---------- Gemini 呼び出し ----------
+function apiError(status, data) {
+  const msg = data?.error?.message || '';
+  let m;
+  if (status === 400 && /api key/i.test(msg)) m = 'APIキーが正しくありません。設定画面で貼り付け直してください。';
+  else if (status === 400) m = `リクエストが受け付けられませんでした（${msg.slice(0, 80)}）`;
+  else if (status === 401 || status === 403) m = 'このAPIキーでは利用できません。キーが有効か確認してください。';
+  else if (status === 404) m = 'このモデルは使えません。設定画面で「一覧を取得」してモデルを選び直してください。';
+  else if (status === 429) m = '利用回数の上限に達しました。1分ほど待つか、1日の上限なら日本時間17時ごろ（夏時間中は16時ごろ）以降に再度お試しください。';
+  else if (status >= 500) m = 'Geminiが混み合っています。少し待ってからもう一度お試しください。';
+  else m = `エラーが起きました（${status}）`;
+  const e = new Error(m); e.status = status; return e;
+}
+async function callGemini(prompt, schema, opt = {}) {
+  const key = opt.key || settings.apiKey;
+  const model = opt.model || settings.model;
+  if (!key) throw new Error('Gemini APIキーが未設定です。「設定」から登録してください。');
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { temperature: opt.temperature ?? 0.9 }
+  };
+  if (opt.system) body.systemInstruction = { parts: [{ text: opt.system }] };
+  if (opt.json !== false) {
+    body.generationConfig.responseMimeType = 'application/json';
+    if (schema) body.generationConfig.responseSchema = schema;
+  }
+  let res;
+  try {
+    res = await fetch(`${API_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify(body),
+      signal: opt.signal
+    });
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+    throw new Error('通信できませんでした。インターネット接続を確認してください。');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw apiError(res.status, data);
+  const cand = data.candidates?.[0];
+  const text = (cand?.content?.parts || []).filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+  if (!text) {
+    const r = cand?.finishReason || data.promptFeedback?.blockReason || '不明';
+    throw new Error(`AIから回答が得られませんでした（理由：${r}）。もう一度お試しください。`);
+  }
+  if (opt.json === false) return text;
+  try { return JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, '')); }
+  catch { throw new Error('AIの回答を読み取れませんでした。もう一度お試しください。'); }
+}
+
+const S = (type, extra = {}) => ({ type, ...extra });
+const SUGGEST_SCHEMA = S('OBJECT', {
+  properties: {
+    suggestions: S('ARRAY', {
+      items: S('OBJECT', {
+        properties: {
+          title: S('STRING'),
+          summary: S('STRING'),
+          time_min: S('INTEGER'),
+          difficulty: S('STRING', { enum: ['かんたん', 'ふつう', '本格'] }),
+          uses: S('ARRAY', { items: S('STRING') })
+        },
+        required: ['title', 'summary', 'time_min', 'difficulty', 'uses']
+      })
+    })
+  },
+  required: ['suggestions']
+});
+const ITEM = S('OBJECT', {
+  properties: { name: S('STRING'), amount: S('NUMBER', { nullable: true }), unit: S('STRING'), note: S('STRING', { nullable: true }) },
+  required: ['name', 'amount', 'unit']
+});
+const RECIPE_SCHEMA = S('OBJECT', {
+  properties: {
+    title: S('STRING'),
+    summary: S('STRING'),
+    servings: S('NUMBER'),
+    time_min: S('INTEGER'),
+    difficulty: S('STRING', { enum: ['かんたん', 'ふつう', '本格'] }),
+    ingredients: S('ARRAY', { items: ITEM }),
+    seasonings: S('ARRAY', { items: ITEM }),
+    steps: S('ARRAY', { items: S('OBJECT', { properties: { text: S('STRING'), timer_sec: S('INTEGER', { nullable: true }) }, required: ['text', 'timer_sec'] }) }),
+    tips: S('ARRAY', { items: S('STRING') })
+  },
+  required: ['title', 'servings', 'time_min', 'difficulty', 'ingredients', 'seasonings', 'steps', 'tips']
+});
+
+const SYSTEM = 'あなたは日本の家庭料理に詳しい料理アシスタントです。冷蔵庫にある食材と家にある調味料だけで作れる、現実的でおいしい家庭料理を提案します。指定されていない食材や調味料は絶対に使いません（水は使ってよい）。分量は日本の家庭で一般的な単位（g、ml、個、本、枚、大さじ、小さじ、カップなど）で示します。';
+
+function recentTitles() {
+  const since = new Date(); since.setDate(since.getDate() - settings.avoidDays);
+  const s = ymd(since);
+  return [...new Set(hist.filter((h) => h.date >= s).map((h) => h.title))];
+}
+function buildContext() {
+  return {
+    must: [...pantry.must],
+    opt: [...pantry.opt],
+    seas: seasonings.filter((s) => s.have).map((s) => s.name),
+    adults: settings.adults,
+    kids: settings.kids,
+    servings: servingsOf(),
+    time: settings.fTime,
+    diff: settings.fDiff,
+    avoid: settings.avoidOn ? recentTitles() : []
+  };
+}
+function conditionText(c) {
+  const lines = [
+    `【必ず使う食材】${c.must.length ? c.must.join('、') + '（どの料理にもこれらを全部使う）' : 'なし'}`,
+    `【あれば使う食材】${c.opt.length ? c.opt.join('、') + '（使っても使わなくてもよい）' : 'なし'}`,
+    `【使える調味料】${c.seas.length ? c.seas.join('、') : 'なし'}（これ以外の調味料は使わない。水は可）`,
+    `【人数】${c.kids ? `大人${c.adults}人・子ども${c.kids}人（子どもは大人の半量として合計${fmtNum(c.servings)}人前）` : `${fmtNum(c.servings)}人前`}`,
+    `【調理時間】${c.time ? c.time + '分以内' : '指定なし'}`,
+    `【難易度】${c.diff || '指定なし'}`
+  ];
+  if (c.avoid.length) lines.push(`【避ける料理】${c.avoid.join('、')}（最近作ったので、同じ料理やよく似た料理は出さない）`);
+  return lines.join('\n');
+}
+
+// ---------- 提案 ----------
+const POT_SVG = '<svg class="pot" viewBox="0 0 64 64" aria-hidden="true"><path class="steam" d="M22 18c-3-4 3-6 0-10" stroke="#e2462c" stroke-width="3" fill="none" stroke-linecap="round"/><path class="steam" d="M32 18c-3-4 3-6 0-10" stroke="#e2462c" stroke-width="3" fill="none" stroke-linecap="round"/><path class="steam" d="M42 18c-3-4 3-6 0-10" stroke="#e2462c" stroke-width="3" fill="none" stroke-linecap="round"/><rect x="10" y="26" width="44" height="26" rx="8" fill="#1f5c3a"/><rect x="6" y="22" width="52" height="7" rx="3.5" fill="#2f7a50"/><rect x="2" y="32" width="8" height="5" rx="2.5" fill="#1f5c3a"/><rect x="54" y="32" width="8" height="5" rx="2.5" fill="#1f5c3a"/></svg>';
+let suggestCtrl = null;
+
+$('#btnSuggest').addEventListener('click', async () => {
+  const out = $('#results');
+  if (!settings.apiKey) { out.innerHTML = '<p class="err">Gemini APIキーが未設定です。「設定」から登録してください。</p>'; return; }
+  // 入力欄に残っている文字も取り込む
+  if ($('#inMust').value.trim()) { addItems('must', $('#inMust').value); $('#inMust').value = ''; }
+  if ($('#inOpt').value.trim()) { addItems('opt', $('#inOpt').value); $('#inOpt').value = ''; }
+  if (!pantry.must.length && !pantry.opt.length) { out.innerHTML = '<p class="err">食材を1つ以上入力してください。</p>'; return; }
+
+  const ctx = buildContext();
+  const btn = $('#btnSuggest');
+  btn.disabled = true;
+  suggestCtrl?.abort(); suggestCtrl = new AbortController();
+  out.innerHTML = `<div class="loading">${POT_SVG}考えています…（10〜20秒ほどかかります）</div>`;
+  out.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const prompt = `${conditionText(ctx)}\n\n上の条件で作れる家庭料理を5品提案してください。\n- 料理名は分かりやすい一般的な名前にする\n- 5品は和・洋・中や調理法（炒める・煮る・焼くなど）が偏らないようにする\n- summaryは40字以内で味や特徴を書く\n- usesには使う食材（調味料は除く）を書く\n- time_minは下ごしらえを含む目安の分数`;
+  try {
+    const data = await callGemini(prompt, SUGGEST_SCHEMA, { system: SYSTEM, signal: suggestCtrl.signal });
+    const list = (data.suggestions || []).filter((s) => s && s.title);
+    if (!list.length) throw new Error('提案が見つかりませんでした。食材や条件を変えてお試しください。');
+    session = { ctx, suggestions: list, at: Date.now() };
+    save(K.session, session);
+    renderResults();
+  } catch (err) {
+    if (err.name !== 'AbortError') out.innerHTML = `<p class="err">${esc(err.message)}</p>`;
+  }
+  btn.disabled = false;
+});
+
+function renderResults() {
+  const out = $('#results');
+  if (!session?.suggestions?.length) { out.innerHTML = ''; return; }
+  const c = session.ctx;
+  out.innerHTML = `<div class="res-head"><h2>おすすめ ${session.suggestions.length}品</h2><small>${esc(fmtNum(c.servings))}人前・${esc(c.must.concat(c.opt).slice(0, 4).join('、'))}${c.must.length + c.opt.length > 4 ? ' ほか' : ''}</small></div>` +
+    session.suggestions.map((s, i) => `
+      <button class="sug" data-sug="${i}">
+        <h3>${esc(s.title)}</h3>
+        <p>${esc(s.summary)}</p>
+        <div class="meta"><span class="tag t">${esc(s.time_min)}分</span><span class="tag">${esc(s.difficulty)}</span>${(s.uses || []).slice(0, 5).map((u) => `<span class="tag">${esc(u)}</span>`).join('')}</div>
+      </button>`).join('');
+}
+$('#results').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-sug]');
+  if (b) openSuggestion(session.suggestions[+b.dataset.sug]);
+});
+
+// ---------- 詳細 ----------
+let current = null; // { recipe, disp }
+let detailCtrl = null;
+
+function cacheKey(title, ctx) { return [title, ctx.servings, ctx.must.join('|'), ctx.opt.join('|'), ctx.seas.length].join('#'); }
+
+async function openSuggestion(sug) {
+  const ctx = session.ctx;
+  const key = cacheKey(sug.title, ctx);
+  openSheet();
+  if (recipeCache[key]) { showRecipe(recipeCache[key]); return; }
+  $('#detailBody').innerHTML = `<h2 class="d-title" id="dTitle">${esc(sug.title)}</h2><div class="loading">${POT_SVG}レシピを書いています…</div>`;
+  detailCtrl?.abort(); detailCtrl = new AbortController();
+  const prompt = `${conditionText(ctx)}\n\n上の条件で「${sug.title}」のレシピを作ってください（概要：${sug.summary}）。\n- servingsは${fmtNum(ctx.servings)}、分量はすべて${fmtNum(ctx.servings)}人前で書く\n- amountは数値（例：0.5、2、150）。「少々」「適量」「ひとつまみ」はamountをnullにしてunitに書く\n- ingredientsは食材（水を含めてよい）、seasoningsは調味料。noteは「一口大に切る」など下ごしらえの補足（なければnull）\n- stepsは1つの手順に1〜2動作で、6〜10手順。焼く・煮る・蒸らす・レンジ加熱など待ち時間がある手順はtimer_secに秒数を入れ、それ以外はnull\n- tipsはおいしく作るコツを2〜3個`;
+  try {
+    const r = await callGemini(prompt, RECIPE_SCHEMA, { system: SYSTEM, temperature: 0.6, signal: detailCtrl.signal });
+    if (!r?.steps?.length) throw new Error('レシピを作れませんでした。もう一度お試しください。');
+    r.title = r.title || sug.title;
+    r.summary = r.summary || sug.summary;
+    r.servings = Number(r.servings) || ctx.servings;
+    r.createdAt = Date.now();
+    recipeCache[key] = r;
+    const keys = Object.keys(recipeCache);
+    if (keys.length > 30) keys.sort((a, b) => (recipeCache[a].createdAt || 0) - (recipeCache[b].createdAt || 0)).slice(0, keys.length - 30).forEach((k) => delete recipeCache[k]);
+    save(K.cache, recipeCache);
+    if (!$('#detail').hidden) showRecipe(r);
+  } catch (err) {
+    if (err.name !== 'AbortError') $('#detailBody').insertAdjacentHTML('beforeend', `<p class="err">${esc(err.message)}</p>`);
+    $('.sheet-body .loading')?.remove();
+  }
+}
+
+function openSheet() {
+  $('#detail').hidden = false;
+  $('#detail').scrollTop = 0;
+  document.body.style.overflow = 'hidden';
+  window.history.pushState({ sheet: 'detail' }, '');
+  sheetPushed = true;
+}
+let sheetPushed = false;
+let ignorePop = 0;
+function closeSheet(fromPop) {
+  detailCtrl?.abort();
+  $('#detail').hidden = true;
+  document.body.style.overflow = '';
+  if (!fromPop && sheetPushed) { sheetPushed = false; ignorePop++; window.history.back(); }
+  sheetPushed = false;
+}
+$('#closeDetail').addEventListener('click', () => closeSheet(false));
+window.addEventListener('popstate', () => {
+  if (ignorePop) { ignorePop--; return; }
+  if (!$('#cook').hidden) { closeCook(true); return; }
+  if (!$('#detail').hidden) closeSheet(true);
+});
+
+// 分量の換算と表示
+const SPOON = /^(大さじ|小さじ)/;
+const COUNT = /^(個|本|枚|株|玉|片|束|パック|切れ|尾|丁|袋|缶|かけ|房|合)/;
+function frac(v, step) {
+  const q = Math.round(v / step) * step;
+  if (q <= 0) return null;
+  const whole = Math.floor(q + 1e-9), rest = Math.round((q - whole) * 12) / 12;
+  const f = { 0: '', [1 / 4]: '1/4', [1 / 3]: '1/3', [1 / 2]: '1/2', [2 / 3]: '2/3', [3 / 4]: '3/4' };
+  const key = Object.keys(f).find((k) => Math.abs(Number(k) - rest) < 0.02);
+  const fs = key !== undefined ? f[key] : fmtNum(rest);
+  if (!whole) return fs;
+  return fs ? `${whole}と${fs}` : String(whole);
+}
+function fmtAmount(item, factor) {
+  const unit = item.unit || '';
+  if (item.amount === null || item.amount === undefined || isNaN(item.amount)) return unit || '適量';
+  const v = item.amount * factor;
+  if (SPOON.test(unit)) return `${unit}${frac(v, 0.25) ?? '少々'}`;
+  if (/^カップ/.test(unit)) return `${frac(v, 0.25) ?? '少々'}${unit}`;
+  if (/^(g|ml|cc|グラム|ミリリットル)$/i.test(unit)) {
+    const r = v >= 100 ? Math.round(v / 10) * 10 : v >= 20 ? Math.round(v / 5) * 5 : Math.max(1, Math.round(v));
+    return `${r}${unit}`;
+  }
+  if (COUNT.test(unit) || !unit) return `${frac(v, v < 1 ? 0.25 : 0.5) ?? '少し'}${unit}`;
+  return `${frac(v, 0.5) ?? fmtNum(v)}${unit}`;
+}
+function ingRows(items, factor) {
+  return (items || []).map((it) => `<tr><td>${esc(it.name)}${it.note ? `<span class="note">${esc(it.note)}</span>` : ''}</td><td class="amt">${esc(fmtAmount(it, factor))}</td></tr>`).join('');
+}
+const fmtTimer = (sec) => `${Math.floor(sec / 60)}:${pad(sec % 60)}`;
+const timerLabel = (sec) => sec >= 60 ? `${Math.round(sec / 60)}分` : `${sec}秒`;
+
+function showRecipe(r, disp) {
+  current = { recipe: r, disp: disp || servingsOf() };
+  renderRecipe();
+}
+function renderRecipe() {
+  const { recipe: r, disp } = current;
+  const factor = disp / (r.servings || disp);
+  $('#detailBody').innerHTML = `
+    <h2 class="d-title" id="dTitle">${esc(r.title)}</h2>
+    <div class="meta"><span class="tag t">${esc(r.time_min)}分</span><span class="tag">${esc(r.difficulty)}</span></div>
+    ${r.summary ? `<p class="d-sum">${esc(r.summary)}</p>` : ''}
+    <div class="d-actions">
+      <button class="btn accent big" id="startCook">調理モード</button>
+      <button class="btn primary big" id="madeIt">作った！</button>
+    </div>
+    <div class="serv">
+      <span>分量</span>
+      <button class="icon-btn" data-serv="-0.5" aria-label="減らす">−</button>
+      <output>${esc(fmtNum(disp))}人前</output>
+      <button class="icon-btn" data-serv="0.5" aria-label="増やす">＋</button>
+      ${disp !== r.servings ? `<button class="btn ghost" data-serv="reset">元に戻す</button>` : ''}
+      <small>AIが${esc(fmtNum(r.servings))}人前で作ったレシピを換算しています</small>
+    </div>
+    <h3>材料</h3>
+    <table class="ing"><tbody>${ingRows(r.ingredients, factor)}</tbody></table>
+    <h3>調味料</h3>
+    <table class="ing"><tbody>${ingRows(r.seasonings, factor) || '<tr><td>なし</td><td></td></tr>'}</tbody></table>
+    <h3>作り方</h3>
+    <ol class="d-steps">${r.steps.map((s) => `<li>${esc(s.text)}${s.timer_sec ? `<br><span class="tm">タイマー ${esc(timerLabel(s.timer_sec))}</span>` : ''}</li>`).join('')}</ol>
+    ${r.tips?.length ? `<h3>コツ</h3><ul class="tips">${r.tips.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}
+    <p class="hint">分量や加熱時間は目安です。火の通りや味を確かめながら調整してください。</p>`;
+}
+$('#detailBody').addEventListener('click', (e) => {
+  const sv = e.target.closest('[data-serv]');
+  if (sv && current) {
+    current.disp = sv.dataset.serv === 'reset' ? current.recipe.servings : Math.max(0.5, Math.min(20, current.disp + Number(sv.dataset.serv)));
+    renderRecipe();
+    return;
+  }
+  if (e.target.closest('#startCook')) openCook();
+  if (e.target.closest('#madeIt')) openMade();
+});
+
+// ---------- 作った！（カレンダー記録） ----------
+function openMade() {
+  $('#madeName').textContent = current.recipe.title;
+  $('#madeDate').value = ymd(new Date());
+  $('#madeModal').hidden = false;
+  $('#madeSave').focus();
+}
+$('#madeCancel').addEventListener('click', () => { $('#madeModal').hidden = true; });
+$('#madeModal').addEventListener('click', (e) => { if (e.target.id === 'madeModal') $('#madeModal').hidden = true; });
+$('#madeSave').addEventListener('click', () => {
+  const date = $('#madeDate').value || ymd(new Date());
+  const r = current.recipe;
+  hist.push({ id: uid(), date, title: r.title, recipe: r, servings: current.disp, savedAt: Date.now() });
+  saveHist();
+  $('#madeModal').hidden = true;
+  calSel = date; calMonth = parseYmd(date); calMonth.setDate(1);
+  toast(`${date.slice(5).replace('-', '/')} に「${r.title}」を記録しました`);
+});
+
+// ---------- 調理モード ----------
+let cookIdx = 0, wakeLock = null, timer = null, audioCtx = null;
+async function requestWake() {
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      $('#wakeNote').textContent = '調理モード中は画面が消えません';
+    } else $('#wakeNote').textContent = 'この端末では画面のスリープ防止が使えません';
+  } catch { $('#wakeNote').textContent = '画面のスリープ防止を有効にできませんでした'; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !$('#cook').hidden) requestWake();
+});
+function openCook() {
+  cookIdx = 0;
+  $('#cook').hidden = false;
+  $('#cookIngrList').hidden = true;
+  window.history.pushState({ sheet: 'cook' }, '');
+  requestWake();
+  renderCook();
+}
+function closeCook(fromPop) {
+  $('#cook').hidden = true;
+  stopTimer();
+  try { wakeLock?.release(); } catch {}
+  wakeLock = null;
+  if (!fromPop) { ignorePop++; window.history.back(); }
+}
+function renderCook() {
+  const r = current.recipe, st = r.steps[cookIdx];
+  $('#cookCount').textContent = `手順 ${cookIdx + 1} / ${r.steps.length}`;
+  $('#cookText').textContent = st.text;
+  $('#cookPrev').disabled = cookIdx === 0;
+  $('#cookNext').textContent = cookIdx === r.steps.length - 1 ? '完成！' : '次へ';
+  const factor = current.disp / (r.servings || current.disp);
+  $('#cookIngrList').innerHTML = [...(r.ingredients || []), ...(r.seasonings || [])]
+    .map((it) => `<div><span>${esc(it.name)}</span><b>${esc(fmtAmount(it, factor))}</b></div>`).join('');
+  renderTimer();
+}
+function renderTimer() {
+  const st = current.recipe.steps[cookIdx];
+  const box = $('#cookTimer');
+  if (timer) {
+    box.hidden = false;
+    box.classList.toggle('done', timer.left <= 0);
+    $('#timerOut').textContent = fmtTimer(Math.max(0, timer.left));
+    $('#timerBtn').textContent = timer.left <= 0 ? '止める' : `止める${timer.step !== cookIdx ? `（手順${timer.step + 1}）` : ''}`;
+  } else if (st.timer_sec) {
+    box.hidden = false;
+    box.classList.remove('done');
+    $('#timerOut').textContent = fmtTimer(st.timer_sec);
+    $('#timerBtn').textContent = 'タイマー開始';
+  } else box.hidden = true;
+}
+function beep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    for (let i = 0; i < 3; i++) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+      const t = audioCtx.currentTime + i * 0.45;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.3, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
+      o.start(t); o.stop(t + 0.4);
+    }
+  } catch {}
+  navigator.vibrate?.([300, 150, 300, 150, 300]);
+}
+function stopTimer() { if (timer) clearInterval(timer.iv); timer = null; }
+$('#timerBtn').addEventListener('click', () => {
+  if (timer) { stopTimer(); renderTimer(); return; }
+  const sec = current.recipe.steps[cookIdx].timer_sec;
+  if (!sec) return;
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch {}
+  const end = Date.now() + sec * 1000;
+  timer = { step: cookIdx, left: sec, rang: false };
+  timer.iv = setInterval(() => {
+    timer.left = Math.ceil((end - Date.now()) / 1000);
+    if (timer.left <= 0 && !timer.rang) { timer.rang = true; beep(); toast(`手順${timer.step + 1}のタイマーが終わりました`); }
+    if (timer.left <= 0 && timer.left % 5 === 0 && timer.left > -60) beep();
+    renderTimer();
+  }, 250);
+  renderTimer();
+});
+$('#cookPrev').addEventListener('click', () => { if (cookIdx > 0) { cookIdx--; renderCook(); } });
+$('#cookNext').addEventListener('click', () => {
+  if (cookIdx < current.recipe.steps.length - 1) { cookIdx++; renderCook(); }
+  else { closeCook(false); toast('おつかれさまでした！'); setTimeout(openMade, 300); }
+});
+$('#cookClose').addEventListener('click', () => closeCook(false));
+$('#cookIngr').addEventListener('click', () => { $('#cookIngrList').hidden = !$('#cookIngrList').hidden; });
+document.addEventListener('keydown', (e) => {
+  if ($('#cook').hidden) return;
+  if (e.key === 'ArrowRight') $('#cookNext').click();
+  if (e.key === 'ArrowLeft') $('#cookPrev').click();
+});
+
+// ---------- カレンダー ----------
+let calMonth = new Date(); calMonth.setDate(1);
+let calSel = ymd(new Date());
+let pendingDel = null;
+function renderCalendar() {
+  const y = calMonth.getFullYear(), m = calMonth.getMonth();
+  $('#calTitle').textContent = `${y}年${m + 1}月`;
+  const first = new Date(y, m, 1).getDay();
+  const days = new Date(y, m + 1, 0).getDate();
+  const byDate = {};
+  for (const h of hist) (byDate[h.date] ||= []).push(h);
+  const today = ymd(new Date());
+  let html = '';
+  for (let i = 0; i < first; i++) html += '<div class="day blank"></div>';
+  for (let d = 1; d <= days; d++) {
+    const ds = `${y}-${pad(m + 1)}-${pad(d)}`, list = byDate[ds] || [];
+    html += `<button class="day ${ds === today ? 'today' : ''} ${ds === calSel ? 'sel' : ''}" data-day="${ds}" aria-label="${m + 1}月${d}日 ${list.length}件"><span class="n">${d}</span>${list.slice(0, 2).map((h) => `<span class="m">${esc(h.title)}</span>`).join('')}${list.length > 2 ? `<span class="more">ほか${list.length - 2}件</span>` : ''}</button>`;
+  }
+  $('#calGrid').innerHTML = html;
+  renderDay();
+}
+function renderDay() {
+  const list = hist.filter((h) => h.date === calSel);
+  const d = parseYmd(calSel);
+  const wd = '日月火水木金土'[d.getDay()];
+  $('#dayPanel').innerHTML = `<h2>${d.getMonth() + 1}月${d.getDate()}日（${wd}）</h2>` + (list.length
+    ? list.map((h) => `<div class="entry"><span class="t">${esc(h.title)}</span><button class="btn" data-view-entry="${esc(h.id)}">レシピ</button><button class="btn ${pendingDel === h.id ? 'accent' : ''}" data-del-entry="${esc(h.id)}">${pendingDel === h.id ? '本当に削除' : '削除'}</button></div>`).join('')
+    : '<p class="hint">この日の記録はありません。レシピ画面の「作った！」で記録できます。</p>');
+}
+$('#calGrid').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-day]');
+  if (b) { calSel = b.dataset.day; pendingDel = null; renderCalendar(); }
+});
+$('#calPrev').addEventListener('click', () => { calMonth.setMonth(calMonth.getMonth() - 1); renderCalendar(); });
+$('#calNext').addEventListener('click', () => { calMonth.setMonth(calMonth.getMonth() + 1); renderCalendar(); });
+$('#dayPanel').addEventListener('click', (e) => {
+  const v = e.target.closest('[data-view-entry]');
+  if (v) {
+    const h = hist.find((x) => x.id === v.dataset.viewEntry);
+    if (h?.recipe) { openSheet(); showRecipe(h.recipe, h.servings || h.recipe.servings); }
+    return;
+  }
+  const d = e.target.closest('[data-del-entry]');
+  if (d) {
+    const id = d.dataset.delEntry;
+    if (pendingDel === id) {
+      hist = hist.filter((x) => x.id !== id);
+      saveHist(); pendingDel = null; renderCalendar(); toast('記録を削除しました');
+    } else { pendingDel = id; renderDay(); }
+  }
+});
+
+// ---------- バックアップ ----------
+$('#exportData').addEventListener('click', () => {
+  const { apiKey, ...rest } = settings;
+  const data = { app: 'fridge-recipe', version: 1, exportedAt: new Date().toISOString(), settings: rest, seasonings, pantry, history: hist };
+  const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `冷蔵庫レシピ_バックアップ_${ymd(new Date())}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  toast('バックアップを書き出しました');
+});
+$('#importData').addEventListener('change', async (e) => {
+  const f = e.target.files?.[0];
+  if (!f) return;
+  try {
+    const d = JSON.parse(await f.text());
+    if (d.app !== 'fridge-recipe') throw new Error();
+    if (d.settings) { const key = settings.apiKey; Object.assign(settings, d.settings, { apiKey: key }); saveSettings(); }
+    if (Array.isArray(d.seasonings)) { seasonings = d.seasonings.filter((s) => s && s.name); saveSeas(); }
+    if (d.pantry) { pantry.must = d.pantry.must || []; pantry.opt = d.pantry.opt || []; savePantry(); }
+    if (Array.isArray(d.history)) { hist = d.history.filter((h) => h && h.date && h.title); saveHist(); }
+    renderAll();
+    toast('バックアップを読み込みました');
+  } catch { toast('このファイルは読み込めませんでした'); }
+  e.target.value = '';
+});
+
+// ---------- 起動 ----------
+function renderAll() { renderSettings(); renderPantry(); renderSeas(); renderResults(); }
+renderAll();
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+})();

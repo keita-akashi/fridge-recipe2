@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>冷蔵庫レシピ</title>
+<meta name="description" content="冷蔵庫にある食材と手持ちの調味料から、AI（Gemini）がおすすめ料理を提案するアプリ">
+<meta name="theme-color" content="#1f5c3a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><rect x="9" y="3" width="30" height="42" rx="6" fill="#fff"/><rect x="9" y="3" width="30" height="14" rx="6" fill="#e2462c"/><rect x="9" y="12" width="30" height="5" fill="#e2462c"/><rect x="13" y="8" width="3" height="6" rx="1.5" fill="#fff"/><rect x="13" y="22" width="3" height="10" rx="1.5" fill="#1f5c3a"/></svg>
+    <h1>冷蔵庫レシピ</h1>
+  </div>
+  <p class="who" id="servingSummary"></p>
+</header>
+
+<main>
+  <!-- ===== さがす ===== -->
+  <section id="view-search" class="view active" aria-label="レシピをさがす">
+    <div id="onboard" class="card onboard" hidden>
+      <h2>はじめに：Gemini APIキーを設定してください</h2>
+      <p>このアプリはGoogleのAI「Gemini」でレシピを作ります。APIキーは無料で取得でき、あなたのブラウザの中だけに保存されます。</p>
+      <button class="btn primary" data-goto="settings">設定を開く</button>
+    </div>
+
+    <div class="card">
+      <h2 class="h-must">必ず使う食材</h2>
+      <div class="adder">
+        <input id="inMust" type="text" placeholder="例：豚こま、キャベツ" enterkeyhint="done" autocomplete="off">
+        <button class="icon-btn mic" data-mic="must" aria-label="音声で入力" hidden><svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-2.1A7 7 0 0 0 19 12h-2Z"/></svg></button>
+        <button class="btn add" data-add="must">追加</button>
+      </div>
+      <ul class="chips must" id="chipsMust"></ul>
+
+      <h2 class="h-opt">あれば使う食材</h2>
+      <div class="adder">
+        <input id="inOpt" type="text" placeholder="例：にんじん、卵" enterkeyhint="done" autocomplete="off">
+        <button class="icon-btn mic" data-mic="opt" aria-label="音声で入力" hidden><svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-2.1A7 7 0 0 0 19 12h-2Z"/></svg></button>
+        <button class="btn add" data-add="opt">追加</button>
+      </div>
+      <ul class="chips opt" id="chipsOpt"></ul>
+      <p class="hint">食材をタップすると「必ず使う」と「あれば使う」を入れ替えられます。複数は「、」やスペースで区切って入力できます。</p>
+      <p class="listening" id="listening" hidden>聞き取り中…食材名を話してください</p>
+    </div>
+
+    <div class="card">
+      <h2>条件</h2>
+      <div class="grid2">
+        <label>調理時間
+          <select id="fTime">
+            <option value="">指定なし</option>
+            <option value="15">15分以内</option>
+            <option value="30">30分以内</option>
+            <option value="60">60分以内</option>
+          </select>
+        </label>
+        <label>難易度
+          <select id="fDiff">
+            <option value="">指定なし</option>
+            <option value="かんたん">かんたん</option>
+            <option value="ふつう">ふつう</option>
+            <option value="本格">本格</option>
+          </select>
+        </label>
+      </div>
+      <label class="check"><input type="checkbox" id="fAvoid"> <span>マンネリ防止：最近作った料理を候補から外す</span></label>
+      <button class="btn primary big" id="btnSuggest">レシピを提案してもらう</button>
+    </div>
+
+    <div id="results"></div>
+  </section>
+
+  <!-- ===== 記録（カレンダー） ===== -->
+  <section id="view-calendar" class="view" aria-label="作った料理の記録">
+    <div class="card cal-card">
+      <div class="cal-head">
+        <button class="icon-btn" id="calPrev" aria-label="前の月"><svg viewBox="0 0 24 24"><path d="M15.4 7.4 14 6l-6 6 6 6 1.4-1.4L10.8 12z"/></svg></button>
+        <h2 id="calTitle"></h2>
+        <button class="icon-btn" id="calNext" aria-label="次の月"><svg viewBox="0 0 24 24"><path d="M8.6 16.6 10 18l6-6-6-6-1.4 1.4 4.6 4.6z"/></svg></button>
+      </div>
+      <div class="cal-week"><span>日</span><span>月</span><span>火</span><span>水</span><span>木</span><span>金</span><span>土</span></div>
+      <div class="cal-grid" id="calGrid"></div>
+    </div>
+    <div class="card" id="dayPanel"></div>
+  </section>
+
+  <!-- ===== 設定 ===== -->
+  <section id="view-settings" class="view" aria-label="設定">
+    <div class="card">
+      <h2>人数</h2>
+      <p class="hint">子どもは大人の半量として分量を計算します。</p>
+      <div class="steppers">
+        <div class="stepper"><span>大人</span><button class="icon-btn" data-step="adults" data-d="-1" aria-label="大人を減らす">−</button><output id="adults">2</output><button class="icon-btn" data-step="adults" data-d="1" aria-label="大人を増やす">＋</button></div>
+        <div class="stepper"><span>子ども</span><button class="icon-btn" data-step="kids" data-d="-1" aria-label="子どもを減らす">−</button><output id="kids">0</output><button class="icon-btn" data-step="kids" data-d="1" aria-label="子どもを増やす">＋</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>うちにある調味料</h2>
+      <p class="hint">持っているものをタップして緑にしてください。AIはこの調味料だけを使います。</p>
+      <ul class="chips seas" id="chipsSeas"></ul>
+      <div class="adder">
+        <input id="inSeas" type="text" placeholder="ほかの調味料を追加（例：コチュジャン）" autocomplete="off">
+        <button class="btn add" id="addSeas">追加</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>マンネリ防止</h2>
+      <label class="inline">直近
+        <select id="avoidDays"><option>7</option><option selected>14</option><option>21</option><option>30</option></select>
+        日間に作った料理を避ける</label>
+    </div>
+
+    <div class="card" id="apiCard">
+      <h2>Gemini APIキー</h2>
+      <ol class="steps-howto">
+        <li><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio（aistudio.google.com/apikey）</a>をGoogleアカウントで開きます。</li>
+        <li>「APIキーを作成」を押し、表示されたキーをコピーします。</li>
+        <li>下の欄に貼り付けて「保存」を押します。</li>
+      </ol>
+      <div class="adder">
+        <input id="apiKey" type="password" placeholder="AIza…" autocomplete="off" spellcheck="false">
+        <button class="btn" id="toggleKey">表示</button>
+      </div>
+      <label>モデル
+        <div class="adder">
+          <select id="model"></select>
+          <button class="btn" id="loadModels">一覧を取得</button>
+        </div>
+      </label>
+      <div class="row-btns">
+        <button class="btn primary" id="saveKey">保存</button>
+        <button class="btn" id="testKey">接続テスト</button>
+      </div>
+      <p class="status" id="apiStatus"></p>
+      <div class="notice">
+        <p><b>無料枠について</b></p>
+        <ul>
+          <li>無料枠では、送信した内容（食材名・人数など）がGoogleのサービス改善に使われることがあります。</li>
+          <li>1日の回数に上限があります。上限は日本時間の17時ごろ（夏時間中は16時ごろ）にリセットされます。</li>
+          <li>APIキーはこのブラウザの中だけに保存され、ほかの人には見えません。キーを人に教えないでください。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>データのバックアップ</h2>
+      <p class="hint">データはこのブラウザの中だけにあります。機種変更やブラウザのデータ削除に備えて書き出せます（APIキーは含みません）。</p>
+      <div class="row-btns">
+        <button class="btn" id="exportData">書き出す</button>
+        <label class="btn file-btn">読み込む<input type="file" id="importData" accept="application/json,.json" hidden></label>
+      </div>
+    </div>
+    <p class="foot">冷蔵庫レシピ v1.0</p>
+  </section>
+</main>
+
+<!-- ===== レシピ詳細 ===== -->
+<div class="sheet" id="detail" hidden role="dialog" aria-modal="true" aria-labelledby="dTitle">
+  <div class="sheet-bar">
+    <button class="btn ghost" id="closeDetail">← 戻る</button>
+  </div>
+  <div class="sheet-body" id="detailBody"></div>
+</div>
+
+<!-- ===== 調理モード ===== -->
+<div class="cook" id="cook" hidden role="dialog" aria-modal="true" aria-label="調理モード">
+  <div class="cook-top">
+    <button class="btn ghost light" id="cookClose">終了</button>
+    <span id="cookCount"></span>
+    <button class="btn ghost light" id="cookIngr">材料</button>
+  </div>
+  <div class="cook-main">
+    <p class="cook-step" id="cookText"></p>
+    <div class="timer" id="cookTimer" hidden>
+      <output id="timerOut">0:00</output>
+      <button class="btn light" id="timerBtn">タイマー開始</button>
+    </div>
+  </div>
+  <div class="cook-ingr" id="cookIngrList" hidden></div>
+  <div class="cook-nav">
+    <button class="btn light big" id="cookPrev">前へ</button>
+    <button class="btn accent big" id="cookNext">次へ</button>
+  </div>
+  <p class="wake" id="wakeNote"></p>
+</div>
+
+<!-- ===== 作った！ダイアログ ===== -->
+<div class="modal" id="madeModal" hidden role="dialog" aria-modal="true" aria-labelledby="madeTitle">
+  <div class="modal-box">
+    <h2 id="madeTitle">カレンダーに記録</h2>
+    <p id="madeName"></p>
+    <label>作った日 <input type="date" id="madeDate"></label>
+    <div class="row-btns">
+      <button class="btn" id="madeCancel">やめる</button>
+      <button class="btn primary" id="madeSave">記録する</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<nav class="tabs" aria-label="画面切り替え">
+  <button class="tab active" data-view="search"><svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 3.7 10.7l4.8 4.8 1.4-1.4-4.8-4.8A6 6 0 0 0 10 4Zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"/></svg>さがす</button>
+  <button class="tab" data-view="calendar"><svg viewBox="0 0 24 24"><path d="M7 2v2H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2V2h-2v2H9V2H7Zm-2 7h14v10H5V9Zm2 2v2h2v-2H7Zm4 0v2h2v-2h-2Zm4 0v2h2v-2h-2Z"/></svg>記録</button>
+  <button class="tab" data-view="settings"><svg viewBox="0 0 24 24"><path d="M19.4 13a7.8 7.8 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.8 7.8 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.6 7.6 0 0 0 1.7 1L11 21h4l.4-2.9a7.6 7.6 0 0 0 1.7-1l2.5 1 2-3.5L19.4 13ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z" transform="translate(-1 0)"/></svg>設定</button>
+</nav>
+
+<script src="app.js"></script>
+</body>
+</html>
