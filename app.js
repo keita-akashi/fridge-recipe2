@@ -7,7 +7,7 @@
 
 // ---------- 定数 ----------
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const DEFAULT_MODELS = ['gemini-flash-latest', 'gemini-flash-lite-latest'];
+const DEFAULT_MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest'];
 const SEASONING_PRESETS = [
   ['塩', 1], ['こしょう', 1], ['砂糖', 1], ['しょうゆ', 1], ['みりん', 1], ['酒', 1], ['酢', 1], ['みそ', 1],
   ['サラダ油', 1], ['ごま油', 1], ['オリーブオイル', 0], ['バター', 0], ['マヨネーズ', 1], ['ケチャップ', 1],
@@ -23,6 +23,7 @@ const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } cat
 
 const settings = Object.assign({ apiKey: '', model: DEFAULT_MODELS[0], adults: 2, kids: 0, avoidDays: 14, avoidOn: true, fTime: '', fDiff: '' }, load(K.settings, {}));
 let seasonings = load(K.seas, null) || SEASONING_PRESETS.map(([name, have]) => ({ name, have: !!have, custom: false }));
+if (!settings.v2) { if (settings.model === 'gemini-flash-latest') settings.model = 'gemini-flash-lite-latest'; settings.v2 = true; save(K.settings, settings); }
 const pantry = Object.assign({ must: [], opt: [] }, load(K.pantry, {}));
 let hist = load(K.hist, []);
 let session = load(K.session, null);
@@ -37,6 +38,7 @@ const saveHist = () => save(K.hist, hist);
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const HEART = '<svg class="hrt" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 3 4.5 6.7 4.5c2.1 0 3.6 1.2 5.3 3 1.7-1.8 3.2-3 5.3-3 3.7 0 5.8 3.9 4.3 7.3C19.5 16.4 12 21 12 21Z"/></svg>';
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const parseYmd = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
@@ -248,7 +250,7 @@ $('#loadModels').addEventListener('click', async (e) => {
       .filter((n) => /^gemini/.test(n) && !/(embed|image|tts|audio|live|vision|robotics|computer)/i.test(n));
     settings.modelList = [...new Set([...DEFAULT_MODELS, ...list])];
     saveSettings(); fillModelSelect(settings.modelList);
-    setApiStatus(`${list.length}個のモデルが使えます。迷ったら「gemini-flash-latest」がおすすめです。`, true);
+    setApiStatus(`${list.length}個のモデルが使えます。迷ったら「gemini-flash-lite-latest」がおすすめです（混雑しにくく速い）。`, true);
   } catch (err) { setApiStatus(err.message, false); }
   btn.disabled = false;
 });
@@ -258,13 +260,34 @@ $('#testKey').addEventListener('click', async (e) => {
   const btn = e.currentTarget; btn.disabled = true;
   setApiStatus('確認中…', true);
   try {
-    const out = await callGemini('「OK」とだけ返してください。', null, { key, model: $('#model').value, json: false });
+    const out = await callGemini('「OK」とだけ返してください。', null, { key, model: $('#model').value, json: false, noFallback: true });
     setApiStatus(`接続できました（${$('#model').value}）：${String(out).slice(0, 20)}`, true);
   } catch (err) { setApiStatus(err.message, false); }
   btn.disabled = false;
 });
 
 // ---------- Gemini 呼び出し ----------
+// 無料枠の回数上限は「モデルごと」に別々。混雑(503)や上限(429)のときは同じモデルで粘らず、
+// 別のモデルに切り替えて1回だけ試す。1日の上限に達したモデルは当日中は使わない。
+const EXHAUSTED_KEY = 'rf.exhausted';
+function exhaustedToday() {
+  const d = load(EXHAUSTED_KEY, {});
+  return d.date === quotaDay() ? d.models || [] : [];
+}
+function markExhausted(model) {
+  const list = exhaustedToday();
+  if (!list.includes(model)) list.push(model);
+  save(EXHAUSTED_KEY, { date: quotaDay(), models: list });
+}
+// 無料枠の1日の上限は太平洋時間0時にリセットされる
+function quotaDay() {
+  try { return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' }); }
+  catch { return new Date(Date.now() - 17 * 3600e3).toISOString().slice(0, 10); }
+}
+function isDailyQuota(data) {
+  const s = JSON.stringify(data?.error?.details || []) + (data?.error?.message || '');
+  return /PerDay|per day|daily/i.test(s);
+}
 function apiError(status, data) {
   const msg = data?.error?.message || '';
   let m;
@@ -272,15 +295,13 @@ function apiError(status, data) {
   else if (status === 400) m = `リクエストが受け付けられませんでした（${msg.slice(0, 80)}）`;
   else if (status === 401 || status === 403) m = 'このAPIキーでは利用できません。キーが有効か確認してください。';
   else if (status === 404) m = 'このモデルは使えません。設定画面で「一覧を取得」してモデルを選び直してください。';
-  else if (status === 429) m = '利用回数の上限に達しました。1分ほど待つか、1日の上限なら日本時間17時ごろ（夏時間中は16時ごろ）以降に再度お試しください。';
-  else if (status >= 500) m = 'Geminiが混み合っています。少し待ってからもう一度お試しください。';
+  else if (status === 429 && isDailyQuota(data)) m = '今日の無料枠を使い切りました。日本時間17時ごろ（夏時間中は16時ごろ）にリセットされます。';
+  else if (status === 429) m = '短時間に使いすぎました。1分ほど待ってからもう一度お試しください。';
+  else if (status >= 500) m = 'Geminiが混み合っています。数分おいてからもう一度お試しください。';
   else m = `エラーが起きました（${status}）`;
-  const e = new Error(m); e.status = status; return e;
+  const e = new Error(m); e.status = status; e.daily = status === 429 && isDailyQuota(data); return e;
 }
-async function callGemini(prompt, schema, opt = {}) {
-  const key = opt.key || settings.apiKey;
-  const model = opt.model || settings.model;
-  if (!key) throw new Error('Gemini APIキーが未設定です。「設定」から登録してください。');
+async function callGeminiOnce(model, key, prompt, schema, opt) {
   const body = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     generationConfig: { temperature: opt.temperature ?? 0.9 }
@@ -314,25 +335,35 @@ async function callGemini(prompt, schema, opt = {}) {
   try { return JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, '')); }
   catch { throw new Error('AIの回答を読み取れませんでした。もう一度お試しください。'); }
 }
+function fallbackModels(first) {
+  const stable = (settings.modelList || []).filter((m) => /flash/.test(m) && !/(preview|exp|pro|thinking)/i.test(m));
+  return [...new Set([first, ...DEFAULT_MODELS, ...stable])];
+}
+async function callGemini(prompt, schema, opt = {}) {
+  const key = opt.key || settings.apiKey;
+  if (!key) throw new Error('Gemini APIキーが未設定です。「設定」から登録してください。');
+  const first = opt.model || settings.model;
+  if (opt.noFallback) return callGeminiOnce(first, key, prompt, schema, opt);
+  const skip = exhaustedToday();
+  const order = fallbackModels(first).filter((m) => !skip.includes(m)).slice(0, 2); // 最大2モデル＝最大2回まで
+  if (!order.length) throw new Error('今日はどのモデルも無料枠を使い切りました。日本時間17時ごろ（夏時間中は16時ごろ）にリセットされます。');
+  let lastErr;
+  for (const model of order) {
+    try {
+      const out = await callGeminiOnce(model, key, prompt, schema, opt);
+      if (model !== first) toast(`混雑のため ${model} で作りました`);
+      return out;
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      lastErr = err;
+      if (err.daily) markExhausted(model);
+      if (!(err.status >= 500 || err.status === 429 || err.status === 404)) throw err; // キー不正などは切り替えても無駄
+    }
+  }
+  throw lastErr;
+}
 
 const S = (type, extra = {}) => ({ type, ...extra });
-const SUGGEST_SCHEMA = S('OBJECT', {
-  properties: {
-    suggestions: S('ARRAY', {
-      items: S('OBJECT', {
-        properties: {
-          title: S('STRING'),
-          summary: S('STRING'),
-          time_min: S('INTEGER'),
-          difficulty: S('STRING', { enum: ['かんたん', 'ふつう', '本格'] }),
-          uses: S('ARRAY', { items: S('STRING') })
-        },
-        required: ['title', 'summary', 'time_min', 'difficulty', 'uses']
-      })
-    })
-  },
-  required: ['suggestions']
-});
 const ITEM = S('OBJECT', {
   properties: { name: S('STRING'), amount: S('NUMBER', { nullable: true }), unit: S('STRING'), note: S('STRING', { nullable: true }) },
   required: ['name', 'amount', 'unit']
@@ -347,10 +378,20 @@ const RECIPE_SCHEMA = S('OBJECT', {
     ingredients: S('ARRAY', { items: ITEM }),
     seasonings: S('ARRAY', { items: ITEM }),
     steps: S('ARRAY', { items: S('OBJECT', { properties: { text: S('STRING'), timer_sec: S('INTEGER', { nullable: true }) }, required: ['text', 'timer_sec'] }) }),
-    tips: S('ARRAY', { items: S('STRING') })
+    tips: S('ARRAY', { items: S('STRING') }),
+    uses: S('ARRAY', { items: S('STRING') })
   },
-  required: ['title', 'servings', 'time_min', 'difficulty', 'ingredients', 'seasonings', 'steps', 'tips']
+  required: ['title', 'summary', 'servings', 'time_min', 'difficulty', 'ingredients', 'seasonings', 'steps', 'tips', 'uses']
 });
+// 提案とレシピを1回の呼び出しでまとめて受け取る（無料枠の回数を節約）
+const SUGGEST_SCHEMA = S('OBJECT', { properties: { suggestions: S('ARRAY', { items: RECIPE_SCHEMA }) }, required: ['suggestions'] });
+const RECIPE_RULES = (sv) => `- servingsは${sv}、分量はすべて${sv}人前で書く
+- amountは数値（例：0.5、2、150）。「少々」「適量」「ひとつまみ」はamountをnullにしてunitに書く
+- ingredientsは食材（水を含めてよい）、seasoningsは調味料。noteは「一口大に切る」など下ごしらえの補足（なければnull）
+- stepsは1つの手順に1〜2動作で、5〜9手順。焼く・煮る・蒸らす・レンジ加熱など待ち時間がある手順はtimer_secに秒数を入れ、それ以外はnull
+- tipsはおいしく作るコツを1〜2個
+- usesには使う食材（調味料は除く）を書く
+- time_minは下ごしらえを含む目安の分数`;
 
 const SYSTEM = 'あなたは日本の家庭料理に詳しい料理アシスタントです。冷蔵庫にある食材と家にある調味料だけで作れる、現実的でおいしい家庭料理を提案します。指定されていない食材や調味料は絶対に使いません（水は使ってよい）。分量は日本の家庭で一般的な単位（g、ml、個、本、枚、大さじ、小さじ、カップなど）で示します。';
 
@@ -401,12 +442,12 @@ $('#btnSuggest').addEventListener('click', async () => {
   const btn = $('#btnSuggest');
   btn.disabled = true;
   suggestCtrl?.abort(); suggestCtrl = new AbortController();
-  out.innerHTML = `<div class="loading">${POT_SVG}考えています…（10〜20秒ほどかかります）</div>`;
+  out.innerHTML = `<div class="loading">${POT_SVG}レシピを考えています…（20〜40秒ほどかかります）</div>`;
   out.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  const prompt = `${conditionText(ctx)}\n\n上の条件で作れる家庭料理を5品提案してください。\n- 料理名は分かりやすい一般的な名前にする\n- 5品は和・洋・中や調理法（炒める・煮る・焼くなど）が偏らないようにする\n- summaryは40字以内で味や特徴を書く\n- usesには使う食材（調味料は除く）を書く\n- time_minは下ごしらえを含む目安の分数`;
+  const prompt = `${conditionText(ctx)}\n\n上の条件で作れる家庭料理を5品、それぞれ材料と作り方まで含めて提案してください。\n- 料理名は分かりやすい一般的な名前にする\n- 5品は和・洋・中や調理法（炒める・煮る・焼くなど）が偏らないようにする\n- summaryは40字以内で味や特徴を書く\n${RECIPE_RULES(fmtNum(ctx.servings))}`;
   try {
     const data = await callGemini(prompt, SUGGEST_SCHEMA, { system: SYSTEM, signal: suggestCtrl.signal });
-    const list = (data.suggestions || []).filter((s) => s && s.title);
+    const list = (data.suggestions || []).filter((s) => s && s.title).map((r) => ({ ...r, servings: Number(r.servings) || ctx.servings, createdAt: Date.now() }));
     if (!list.length) throw new Error('提案が見つかりませんでした。食材や条件を変えてお試しください。');
     session = { ctx, suggestions: list, at: Date.now() };
     save(K.session, session);
@@ -444,6 +485,7 @@ async function openSuggestion(sug) {
   const ctx = session.ctx;
   const key = cacheKey(sug.title, ctx);
   openSheet();
+  if (sug.steps?.length) { showRecipe(sug); return; }
   if (recipeCache[key]) { showRecipe(recipeCache[key]); return; }
   $('#detailBody').innerHTML = `<h2 class="d-title" id="dTitle">${esc(sug.title)}</h2><div class="loading">${POT_SVG}レシピを書いています…</div>`;
   detailCtrl?.abort(); detailCtrl = new AbortController();
@@ -568,6 +610,7 @@ $('#detailBody').addEventListener('click', (e) => {
 function openMade() {
   $('#madeName').textContent = current.recipe.title;
   $('#madeDate').value = ymd(new Date());
+  $('#madeGood').checked = false;
   $('#madeModal').hidden = false;
   $('#madeSave').focus();
 }
@@ -576,7 +619,7 @@ $('#madeModal').addEventListener('click', (e) => { if (e.target.id === 'madeModa
 $('#madeSave').addEventListener('click', () => {
   const date = $('#madeDate').value || ymd(new Date());
   const r = current.recipe;
-  hist.push({ id: uid(), date, title: r.title, recipe: r, servings: current.disp, savedAt: Date.now() });
+  hist.push({ id: uid(), date, title: r.title, recipe: r, servings: current.disp, good: $('#madeGood').checked, savedAt: Date.now() });
   saveHist();
   $('#madeModal').hidden = true;
   calSel = date; calMonth = parseYmd(date); calMonth.setDate(1);
@@ -695,7 +738,7 @@ function renderCalendar() {
   for (let i = 0; i < first; i++) html += '<div class="day blank"></div>';
   for (let d = 1; d <= days; d++) {
     const ds = `${y}-${pad(m + 1)}-${pad(d)}`, list = byDate[ds] || [];
-    html += `<button class="day ${ds === today ? 'today' : ''} ${ds === calSel ? 'sel' : ''}" data-day="${ds}" aria-label="${m + 1}月${d}日 ${list.length}件"><span class="n">${d}</span>${list.slice(0, 2).map((h) => `<span class="m">${esc(h.title)}</span>`).join('')}${list.length > 2 ? `<span class="more">ほか${list.length - 2}件</span>` : ''}</button>`;
+    html += `<button class="day ${ds === today ? 'today' : ''} ${ds === calSel ? 'sel' : ''}" data-day="${ds}" aria-label="${m + 1}月${d}日 ${list.length}件${list.some((h) => h.good) ? '（おいしかったあり）' : ''}"><span class="n">${d}</span>${list.slice(0, 2).map((h) => `<span class="m ${h.good ? 'good' : ''}">${h.good ? '♥ ' : ''}${esc(h.title)}</span>`).join('')}${list.length > 2 ? `<span class="more">ほか${list.length - 2}件</span>` : ''}</button>`;
   }
   $('#calGrid').innerHTML = html;
   renderDay();
@@ -705,7 +748,7 @@ function renderDay() {
   const d = parseYmd(calSel);
   const wd = '日月火水木金土'[d.getDay()];
   $('#dayPanel').innerHTML = `<h2>${d.getMonth() + 1}月${d.getDate()}日（${wd}）</h2>` + (list.length
-    ? list.map((h) => `<div class="entry"><span class="t">${esc(h.title)}</span><button class="btn" data-view-entry="${esc(h.id)}">レシピ</button><button class="btn ${pendingDel === h.id ? 'accent' : ''}" data-del-entry="${esc(h.id)}">${pendingDel === h.id ? '本当に削除' : '削除'}</button></div>`).join('')
+    ? list.map((h) => `<div class="entry"><span class="t">${h.good ? HEART : ''}${esc(h.title)}</span><button class="btn good-btn ${h.good ? 'on' : ''}" data-good-entry="${esc(h.id)}" aria-pressed="${!!h.good}">${HEART}おいしかった</button><button class="btn" data-view-entry="${esc(h.id)}">レシピ</button><button class="btn ${pendingDel === h.id ? 'accent' : ''}" data-del-entry="${esc(h.id)}">${pendingDel === h.id ? '本当に削除' : '削除'}</button></div>`).join('')
     : '<p class="hint">この日の記録はありません。レシピ画面の「作った！」で記録できます。</p>');
 }
 $('#calGrid').addEventListener('click', (e) => {
@@ -715,6 +758,12 @@ $('#calGrid').addEventListener('click', (e) => {
 $('#calPrev').addEventListener('click', () => { calMonth.setMonth(calMonth.getMonth() - 1); renderCalendar(); });
 $('#calNext').addEventListener('click', () => { calMonth.setMonth(calMonth.getMonth() + 1); renderCalendar(); });
 $('#dayPanel').addEventListener('click', (e) => {
+  const g = e.target.closest('[data-good-entry]');
+  if (g) {
+    const h = hist.find((x) => x.id === g.dataset.goodEntry);
+    if (h) { h.good = !h.good; saveHist(); renderCalendar(); toast(h.good ? `「${h.title}」をおいしかった料理にしました` : 'チェックを外しました'); }
+    return;
+  }
   const v = e.target.closest('[data-view-entry]');
   if (v) {
     const h = hist.find((x) => x.id === v.dataset.viewEntry);

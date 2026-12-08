@@ -147,7 +147,8 @@
         <p><b>無料枠について</b></p>
         <ul>
           <li>無料枠では、送信した内容（食材名・人数など）がGoogleのサービス改善に使われることがあります。</li>
-          <li>1日の回数に上限があります。上限は日本時間の17時ごろ（夏時間中は16時ごろ）にリセットされます。</li>
+          <li>回数の上限はモデルごとに別々で、モデルによっては1日20回程度と少なめです。上限は日本時間の17時ごろ（夏時間中は16時ごろ）にリセットされます。</li>
+          <li>混雑や上限のときは、自動で別のモデルに切り替えて1回だけ試します。1回の提案で5品分のレシピをまとめて受け取るので、レシピを開くたびに回数は減りません。</li>
           <li>APIキーはこのブラウザの中だけに保存され、ほかの人には見えません。キーを人に教えないでください。</li>
         </ul>
       </div>
@@ -161,7 +162,7 @@
         <label class="btn file-btn">読み込む<input type="file" id="importData" accept="application/json,.json" hidden></label>
       </div>
     </div>
-    <p class="foot">冷蔵庫レシピ v1.0</p>
+    <p class="foot">冷蔵庫レシピ v1.2</p>
   </section>
 </main>
 
@@ -201,6 +202,7 @@
     <h2 id="madeTitle">カレンダーに記録</h2>
     <p id="madeName"></p>
     <label>作った日 <input type="date" id="madeDate"></label>
+    <label class="check"><input type="checkbox" id="madeGood"> <span>おいしかった（あとからカレンダーでも付けられます）</span></label>
     <div class="row-btns">
       <button class="btn" id="madeCancel">やめる</button>
       <button class="btn primary" id="madeSave">記録する</button>

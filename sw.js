@@ -1,7 +1,7 @@
 // 冷蔵庫レシピ Service Worker
 // アプリ本体だけをキャッシュし、Gemini APIへの通信はキャッシュしません。
 // 更新を配信するときは VERSION を変えてください。
-const VERSION = 'v1.0.0';
+const VERSION = 'v1.2.0';
 const CACHE = 'fridge-recipe-' + VERSION;
 const FILES = [
   './',
