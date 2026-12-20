@@ -72,6 +72,10 @@
           </select>
         </label>
       </div>
+      <div class="field">
+        <span class="flabel">料理の種類（複数選べます。選ばなければおまかせ）</span>
+        <ul class="chips genre" id="chipsGenre"></ul>
+      </div>
       <label class="check"><input type="checkbox" id="fAvoid"> <span>マンネリ防止：最近作った料理を候補から外す</span></label>
       <button class="btn primary big" id="btnSuggest">レシピを提案してもらう</button>
     </div>
@@ -112,6 +116,15 @@
         <input id="inSeas" type="text" placeholder="ほかの調味料を追加（例：コチュジャン）" autocomplete="off">
         <button class="btn add" id="addSeas">追加</button>
       </div>
+    </div>
+
+    <div class="card">
+      <h2>台所の設備</h2>
+      <p class="hint">AIはここにある器具だけで作れる料理を提案し、複数の料理の段取りもこの設備に合わせて組みます。</p>
+      <label class="inline">コンロ
+        <select id="burners"><option value="1">1口</option><option value="2">2口</option><option value="3">3口</option><option value="4">4口</option></select>
+      </label>
+      <ul class="chips seas" id="chipsEquip"></ul>
     </div>
 
     <div class="card">
@@ -162,7 +175,7 @@
         <label class="btn file-btn">読み込む<input type="file" id="importData" accept="application/json,.json" hidden></label>
       </div>
     </div>
-    <p class="foot">冷蔵庫レシピ v1.2.1</p>
+    <p class="foot">冷蔵庫レシピ v1.3</p>
   </section>
 </main>
 
@@ -181,8 +194,12 @@
     <span id="cookCount"></span>
     <button class="btn ghost light" id="cookIngr">材料</button>
   </div>
+  <div class="cook-timers" id="cookTimers"></div>
+  <div class="cook-tabs" id="cookTabs" role="tablist"></div>
   <div class="cook-main">
+    <span class="dish-label" id="cookDish" hidden></span>
     <p class="cook-step" id="cookText"></p>
+    <p class="cook-note" id="cookNote" hidden></p>
     <div class="timer" id="cookTimer" hidden>
       <output id="timerOut">0:00</output>
       <button class="btn light" id="timerBtn">タイマー開始</button>
@@ -200,14 +217,19 @@
 <div class="modal" id="madeModal" hidden role="dialog" aria-modal="true" aria-labelledby="madeTitle">
   <div class="modal-box">
     <h2 id="madeTitle">カレンダーに記録</h2>
-    <p id="madeName"></p>
     <label>作った日 <input type="date" id="madeDate"></label>
-    <label class="check"><input type="checkbox" id="madeGood"> <span>おいしかった（あとからカレンダーでも付けられます）</span></label>
+    <div id="madeList" class="made-list"></div>
+    <p class="hint">「おいしかった」はあとからカレンダーでも付けられます。</p>
     <div class="row-btns">
       <button class="btn" id="madeCancel">やめる</button>
       <button class="btn primary" id="madeSave">記録する</button>
     </div>
   </div>
+</div>
+
+<div class="multibar" id="multiBar" hidden>
+  <button class="btn ghost" id="pickClear">選択解除</button>
+  <button class="btn accent" id="pickGo"></button>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

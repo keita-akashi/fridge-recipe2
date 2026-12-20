@@ -15,13 +15,17 @@ const SEASONING_PRESETS = [
   ['コンソメ', 0], ['オイスターソース', 0], ['豆板醤', 0], ['片栗粉', 0], ['小麦粉', 0], ['パン粉', 0],
   ['にんにく（チューブ）', 0], ['しょうが（チューブ）', 0], ['白ごま', 0], ['カレー粉', 0], ['一味・七味', 0], ['顆粒和風だし', 0]
 ];
+const GENRES = ['炒め物', '煮物', '焼き物', '揚げ物', '蒸し物・レンジ', 'スープ・汁物', 'サラダ・和え物', 'ご飯もの・丼', '麺類'];
+const EQUIP = [['microwave', '電子レンジ'], ['oven', 'オーブン'], ['toaster', 'オーブントースター'], ['grill', '魚焼きグリル'], ['ricecooker', '炊飯器']];
+const DISH_COLORS = ['#e2462c', '#2f7a50', '#c27c00', '#3a6fd8'];
+const MAX_PICK = 4;
 const K = { settings: 'rf.settings', seas: 'rf.seasonings', pantry: 'rf.pantry', hist: 'rf.history', session: 'rf.session', cache: 'rf.recipeCache' };
 
 // ---------- 保存 ----------
 const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { toast('保存できませんでした（ブラウザの容量不足の可能性）'); } };
 
-const settings = Object.assign({ apiKey: '', model: DEFAULT_MODELS[0], adults: 2, kids: 0, avoidDays: 14, avoidOn: true, fTime: '', fDiff: '' }, load(K.settings, {}));
+const settings = Object.assign({ apiKey: '', model: DEFAULT_MODELS[0], adults: 2, kids: 0, avoidDays: 14, avoidOn: true, fTime: '', fDiff: '', genres: [], burners: 2, equip: { microwave: true, ricecooker: true } }, load(K.settings, {}));
 let seasonings = load(K.seas, null) || SEASONING_PRESETS.map(([name, have]) => ({ name, have: !!have, custom: false }));
 if (!settings.v2) { if (settings.model === 'gemini-flash-latest') settings.model = 'gemini-flash-lite-latest'; settings.v2 = true; save(K.settings, settings); }
 const pantry = Object.assign({ must: [], opt: [] }, load(K.pantry, {}));
@@ -69,6 +73,7 @@ function showView(name) {
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
   $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === name));
   if (name === 'calendar') renderCalendar();
+  renderMultiBar();
   window.scrollTo(0, 0);
 }
 $$('.tab').forEach((t) => t.addEventListener('click', () => showView(t.dataset.view)));
@@ -198,6 +203,9 @@ function renderSettings() {
   $('#fDiff').value = settings.fDiff;
   $('#fAvoid').nextElementSibling.textContent = `マンネリ防止：直近${settings.avoidDays}日間に作った料理を候補から外す`;
   $('#apiKey').value = settings.apiKey;
+  $('#burners').value = String(settings.burners);
+  $('#chipsGenre').innerHTML = GENRES.map((g) => `<li class="chip ${settings.genres.includes(g) ? 'have' : ''}"><button class="nm" data-genre="${esc(g)}" aria-pressed="${settings.genres.includes(g)}">${esc(g)}</button></li>`).join('');
+  $('#chipsEquip').innerHTML = EQUIP.map(([k, n]) => `<li class="chip ${settings.equip[k] ? 'have' : ''}"><button class="nm" data-equip="${k}" aria-pressed="${!!settings.equip[k]}">${esc(n)}</button></li>`).join('');
   fillModelSelect(settings.modelList || DEFAULT_MODELS);
   renderHeader();
 }
@@ -209,6 +217,18 @@ $$('[data-step]').forEach((b) => b.addEventListener('click', () => {
 }));
 $('#avoidDays').addEventListener('change', (e) => { settings.avoidDays = Number(e.target.value); saveSettings(); renderSettings(); });
 $('#fAvoid').addEventListener('change', (e) => { settings.avoidOn = e.target.checked; saveSettings(); });
+$('#chipsGenre').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-genre]'); if (!b) return;
+  const g = b.dataset.genre;
+  settings.genres = settings.genres.includes(g) ? settings.genres.filter((x) => x !== g) : [...settings.genres, g];
+  saveSettings(); renderSettings();
+});
+$('#chipsEquip').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-equip]'); if (!b) return;
+  settings.equip[b.dataset.equip] = !settings.equip[b.dataset.equip];
+  saveSettings(); renderSettings();
+});
+$('#burners').addEventListener('change', (e) => { settings.burners = Number(e.target.value); saveSettings(); });
 $('#fTime').addEventListener('change', (e) => { settings.fTime = e.target.value; saveSettings(); });
 $('#fDiff').addEventListener('change', (e) => { settings.fDiff = e.target.value; saveSettings(); });
 
@@ -379,9 +399,10 @@ const RECIPE_SCHEMA = S('OBJECT', {
     seasonings: S('ARRAY', { items: ITEM }),
     steps: S('ARRAY', { items: S('OBJECT', { properties: { text: S('STRING'), timer_sec: S('INTEGER', { nullable: true }) }, required: ['text', 'timer_sec'] }) }),
     tips: S('ARRAY', { items: S('STRING') }),
-    uses: S('ARRAY', { items: S('STRING') })
+    uses: S('ARRAY', { items: S('STRING') }),
+    genre: S('STRING', { enum: GENRES })
   },
-  required: ['title', 'summary', 'servings', 'time_min', 'difficulty', 'ingredients', 'seasonings', 'steps', 'tips', 'uses']
+  required: ['genre', 'title', 'summary', 'servings', 'time_min', 'difficulty', 'ingredients', 'seasonings', 'steps', 'tips', 'uses']
 });
 // 提案とレシピを1回の呼び出しでまとめて受け取る（無料枠の回数を節約）
 const SUGGEST_SCHEMA = S('OBJECT', { properties: { suggestions: S('ARRAY', { items: RECIPE_SCHEMA }) }, required: ['suggestions'] });
@@ -391,7 +412,8 @@ const RECIPE_RULES = (sv) => `- servingsは${sv}、分量はすべて${sv}人前
 - stepsは1つの手順に1〜2動作で、5〜9手順。焼く・煮る・蒸らす・レンジ加熱など待ち時間がある手順はtimer_secに秒数を入れ、それ以外はnull
 - tipsはおいしく作るコツを1〜2個
 - usesには使う食材（調味料は除く）を書く
-- time_minは下ごしらえを含む目安の分数`;
+- time_minは下ごしらえを含む目安の分数
+- genreは料理の種類（${GENRES.join('／')}のどれか1つ）`;
 
 const SYSTEM = 'あなたは日本の家庭料理に詳しい料理アシスタントです。冷蔵庫にある食材と家にある調味料だけで作れる、現実的でおいしい家庭料理を提案します。指定されていない食材や調味料は絶対に使いません（水は使ってよい）。分量は日本の家庭で一般的な単位（g、ml、個、本、枚、大さじ、小さじ、カップなど）で示します。';
 
@@ -410,7 +432,10 @@ function buildContext() {
     servings: servingsOf(),
     time: settings.fTime,
     diff: settings.fDiff,
-    avoid: settings.avoidOn ? recentTitles() : []
+    avoid: settings.avoidOn ? recentTitles() : [],
+    genres: [...settings.genres],
+    burners: settings.burners,
+    equip: EQUIP.filter(([k]) => settings.equip[k]).map(([, n]) => n)
   };
 }
 function conditionText(c) {
@@ -422,6 +447,8 @@ function conditionText(c) {
     `【調理時間】${c.time ? c.time + '分以内' : '指定なし'}`,
     `【難易度】${c.diff || '指定なし'}`
   ];
+  if (c.genres?.length) lines.push(`【料理の種類】${c.genres.join('、')}（この種類の料理だけを出す）`);
+  if (c.burners) lines.push(`【台所の設備】コンロ${c.burners}口${c.equip?.length ? '、' + c.equip.join('、') : ''}（これ以外の調理器具が必要な料理は出さない）`);
   if (c.avoid.length) lines.push(`【避ける料理】${c.avoid.join('、')}（最近作ったので、同じ料理やよく似た料理は出さない）`);
   return lines.join('\n');
 }
@@ -444,12 +471,12 @@ $('#btnSuggest').addEventListener('click', async () => {
   suggestCtrl?.abort(); suggestCtrl = new AbortController();
   out.innerHTML = `<div class="loading">${POT_SVG}レシピを考えています…（20〜40秒ほどかかります）</div>`;
   out.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  const prompt = `${conditionText(ctx)}\n\n上の条件で作れる家庭料理を5品、それぞれ材料と作り方まで含めて提案してください。\n- 料理名は分かりやすい一般的な名前にする\n- 5品は和・洋・中や調理法（炒める・煮る・焼くなど）が偏らないようにする\n- summaryは40字以内で味や特徴を書く\n${RECIPE_RULES(fmtNum(ctx.servings))}`;
+  const prompt = `${conditionText(ctx)}\n\n上の条件で作れる家庭料理を5品、それぞれ材料と作り方まで含めて提案してください。\n- 料理名は分かりやすい一般的な名前にする\n${ctx.genres.length > 1 ? '- 5品は【料理の種類】の中でなるべく種類を振り分ける\n' : ctx.genres.length ? '' : '- 5品は和・洋・中や調理法（炒める・煮る・焼くなど）が偏らないようにする\n'}- summaryは40字以内で味や特徴を書く\n${RECIPE_RULES(fmtNum(ctx.servings))}`;
   try {
     const data = await callGemini(prompt, SUGGEST_SCHEMA, { system: SYSTEM, signal: suggestCtrl.signal });
     const list = (data.suggestions || []).filter((s) => s && s.title).map((r) => ({ ...r, servings: Number(r.servings) || ctx.servings, createdAt: Date.now() }));
     if (!list.length) throw new Error('提案が見つかりませんでした。食材や条件を変えてお試しください。');
-    session = { ctx, suggestions: list, at: Date.now() };
+    session = { ctx, suggestions: list, picked: [], plans: {}, at: Date.now() };
     save(K.session, session);
     renderResults();
   } catch (err) {
@@ -458,30 +485,62 @@ $('#btnSuggest').addEventListener('click', async () => {
   btn.disabled = false;
 });
 
+const CHECK_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg>';
 function renderResults() {
   const out = $('#results');
-  if (!session?.suggestions?.length) { out.innerHTML = ''; return; }
+  if (!session?.suggestions?.length) { out.innerHTML = ''; renderMultiBar(); return; }
+  session.picked ||= []; session.plans ||= {};
   const c = session.ctx;
-  out.innerHTML = `<div class="res-head"><h2>おすすめ ${session.suggestions.length}品</h2><small>${esc(fmtNum(c.servings))}人前・${esc(c.must.concat(c.opt).slice(0, 4).join('、'))}${c.must.length + c.opt.length > 4 ? ' ほか' : ''}</small></div>` +
-    session.suggestions.map((s, i) => `
-      <button class="sug" data-sug="${i}">
-        <h3>${esc(s.title)}</h3>
-        <p>${esc(s.summary)}</p>
-        <div class="meta"><span class="tag t">${esc(s.time_min)}分</span><span class="tag">${esc(s.difficulty)}</span>${(s.uses || []).slice(0, 5).map((u) => `<span class="tag">${esc(u)}</span>`).join('')}</div>
-      </button>`).join('');
+  out.innerHTML = `<div class="res-head"><h2>おすすめ ${session.suggestions.length}品</h2><small>${esc(fmtNum(c.servings))}人前・${esc(c.must.concat(c.opt).slice(0, 4).join('、'))}${c.must.length + c.opt.length > 4 ? ' ほか' : ''}</small></div>
+    <p class="hint pick-hint">右の「選ぶ」で2〜${MAX_PICK}品を選ぶと、まとめて調理できます。</p>` +
+    session.suggestions.map((s, i) => {
+      const pi = session.picked.indexOf(i);
+      const col = pi >= 0 ? DISH_COLORS[pi] : '';
+      return `
+      <div class="sug ${pi >= 0 ? 'picked' : ''}" ${pi >= 0 ? `style="--dc:${col}"` : ''}>
+        <button class="sug-main" data-sug="${i}">
+          <h3>${esc(s.title)}</h3>
+          <p>${esc(s.summary)}</p>
+          <div class="meta"><span class="tag t">${esc(s.time_min)}分</span>${s.genre ? `<span class="tag g">${esc(s.genre)}</span>` : ''}<span class="tag">${esc(s.difficulty)}</span>${(s.uses || []).slice(0, 4).map((u) => `<span class="tag">${esc(u)}</span>`).join('')}</div>
+        </button>
+        <button class="pick" data-pick="${i}" aria-pressed="${pi >= 0}" aria-label="${esc(s.title)}を${pi >= 0 ? '選択から外す' : '選ぶ'}">${pi >= 0 ? `<span class="pnum">${pi + 1}</span>` : CHECK_SVG}<span>${pi >= 0 ? '選択中' : '選ぶ'}</span></button>
+      </div>`;
+    }).join('');
+  renderMultiBar();
+}
+function renderMultiBar() {
+  const n = session?.picked?.length || 0;
+  const show = n >= 2 && $('#view-search').classList.contains('active');
+  $('#multiBar').hidden = !show;
+  document.body.classList.toggle('has-bar', show);
+  $('#pickGo').textContent = `${n}品をまとめて作る`;
 }
 $('#results').addEventListener('click', (e) => {
+  const pk = e.target.closest('[data-pick]');
+  if (pk) {
+    const i = +pk.dataset.pick;
+    const at = session.picked.indexOf(i);
+    if (at >= 0) session.picked.splice(at, 1);
+    else if (session.picked.length >= MAX_PICK) { toast(`まとめて作れるのは${MAX_PICK}品までです`); return; }
+    else session.picked.push(i);
+    save(K.session, session); renderResults();
+    return;
+  }
   const b = e.target.closest('[data-sug]');
   if (b) openSuggestion(session.suggestions[+b.dataset.sug]);
 });
+$('#pickClear').addEventListener('click', () => { session.picked = []; save(K.session, session); renderResults(); });
+$('#pickGo').addEventListener('click', () => openMulti());
 
 // ---------- 詳細 ----------
 let current = null; // { recipe, disp }
+let multi = null;   // まとめて作る { dishes:[{recipe,color}], disp, plan }
 let detailCtrl = null;
 
 function cacheKey(title, ctx) { return [title, ctx.servings, ctx.must.join('|'), ctx.opt.join('|'), ctx.seas.length].join('#'); }
 
 async function openSuggestion(sug) {
+  multi = null;
   const ctx = session.ctx;
   const key = cacheKey(sug.title, ctx);
   openSheet();
@@ -519,6 +578,8 @@ let sheetPushed = false;
 let ignorePop = 0;
 function closeSheet(fromPop) {
   detailCtrl?.abort();
+  planCtrl?.abort();
+  multi = null;
   $('#detail').hidden = true;
   document.body.style.overflow = '';
   if (!fromPop && sheetPushed) { sheetPushed = false; ignorePop++; window.history.back(); }
@@ -563,14 +624,16 @@ function ingRows(items, factor) {
 const fmtTimer = (sec) => `${Math.floor(sec / 60)}:${pad(sec % 60)}`;
 const timerLabel = (sec) => sec >= 60 ? `${Math.round(sec / 60)}分` : `${sec}秒`;
 
-function showRecipe(r, disp) {
-  current = { recipe: r, disp: disp || servingsOf() };
+function showRecipe(r, disp, back) {
+  multi = null;
+  current = { recipe: r, disp: disp || servingsOf(), back: back || null };
   renderRecipe();
 }
 function renderRecipe() {
   const { recipe: r, disp } = current;
   const factor = disp / (r.servings || disp);
   $('#detailBody').innerHTML = `
+    ${current.back ? '<button class="btn ghost back-multi" data-back-multi>← まとめて作る画面に戻る</button>' : ''}
     <h2 class="d-title" id="dTitle">${esc(r.title)}</h2>
     <div class="meta"><span class="tag t">${esc(r.time_min)}分</span><span class="tag">${esc(r.difficulty)}</span></div>
     ${r.summary ? `<p class="d-sum">${esc(r.summary)}</p>` : ''}
@@ -596,21 +659,147 @@ function renderRecipe() {
     <p class="hint">分量や加熱時間は目安です。火の通りや味を確かめながら調整してください。</p>`;
 }
 $('#detailBody').addEventListener('click', (e) => {
+  if (multi) { onMultiClick(e); return; }
+  if (e.target.closest('[data-back-multi]') && current?.back) { multi = current.back; current = null; renderMulti(); $('#detail').scrollTop = 0; return; }
   const sv = e.target.closest('[data-serv]');
   if (sv && current) {
     current.disp = sv.dataset.serv === 'reset' ? current.recipe.servings : Math.max(0.5, Math.min(20, current.disp + Number(sv.dataset.serv)));
     renderRecipe();
     return;
   }
-  if (e.target.closest('#startCook')) openCook();
-  if (e.target.closest('#madeIt')) openMade();
+  if (e.target.closest('#startCook')) openCook({ dishes: [{ recipe: current.recipe }], disp: current.disp, mode: 'tabs' });
+  if (e.target.closest('#madeIt')) openMade([{ recipe: current.recipe }], current.disp);
 });
 
+// ---------- まとめて作る ----------
+function multiKey(dishes) { return dishes.map((d) => d.recipe.title).join('｜'); }
+function openMulti() {
+  const dishes = session.picked.map((i, n) => ({ recipe: session.suggestions[i], color: DISH_COLORS[n] }));
+  multi = { dishes, disp: servingsOf(), plan: session.plans?.[multiKey(dishes)] || null, loading: false };
+  current = null;
+  openSheet();
+  renderMulti();
+}
+const dot = (c) => `<i class="dot" style="background:${c}"></i>`;
+function mergedIngredients(dishes, disp) {
+  const map = new Map();
+  for (const d of dishes) {
+    const f = disp / (d.recipe.servings || disp);
+    for (const [kind, list] of [['ing', d.recipe.ingredients], ['seas', d.recipe.seasonings]]) {
+      for (const it of list || []) {
+        const key = kind + '|' + it.name + '|' + (it.unit || '');
+        const row = map.get(key) || { kind, name: it.name, unit: it.unit, amount: 0, colors: [] };
+        if (it.amount === null || it.amount === undefined || isNaN(it.amount) || row.amount === null) row.amount = null;
+        else row.amount += it.amount * f;
+        if (!row.colors.includes(d.color)) row.colors.push(d.color);
+        map.set(key, row);
+      }
+    }
+  }
+  return [...map.values()];
+}
+function mergedRows(rows) {
+  return rows.map((r) => `<tr><td>${r.colors.map(dot).join('')}${esc(r.name)}</td><td class="amt">${esc(fmtAmount(r, 1))}</td></tr>`).join('');
+}
+function planHtml(plan, dishes) {
+  return `<div class="plan">
+    <p class="plan-sum"><b>約${esc(plan.total_min)}分</b>　${esc(plan.overview || '')}</p>
+    <ol class="d-steps plan-steps">${plan.steps.map((st) => {
+      const d = dishes[st.dish - 1];
+      return `<li style="--dc:${d ? d.color : 'var(--sub)'}"><span class="dl">${esc(d ? d.recipe.title : '共通の下ごしらえ')}</span>${esc(st.text)}${st.timer_sec ? `<br><span class="tm">タイマー ${esc(timerLabel(st.timer_sec))}</span>` : ''}${st.note ? `<span class="pn">${esc(st.note)}</span>` : ''}</li>`;
+    }).join('')}</ol></div>`;
+}
+function renderMulti() {
+  const { dishes, disp, plan, loading } = multi;
+  const rows = mergedIngredients(dishes, disp);
+  const total = Math.max(...dishes.map((d) => Number(d.recipe.time_min) || 0));
+  $('#detailBody').innerHTML = `
+    <h2 class="d-title" id="dTitle">${dishes.length}品をまとめて作る</h2>
+    <ul class="multi-dishes">${dishes.map((d, i) => `<li style="--dc:${d.color}"><span class="mn">${i + 1}</span><span class="mt">${esc(d.recipe.title)}</span><span class="tag t">${esc(d.recipe.time_min)}分</span></li>`).join('')}</ul>
+    <div class="serv">
+      <span>分量</span>
+      <button class="icon-btn" data-mserv="-0.5" aria-label="減らす">−</button>
+      <output>各${esc(fmtNum(disp))}人前</output>
+      <button class="icon-btn" data-mserv="0.5" aria-label="増やす">＋</button>
+    </div>
+    <div class="mode-cards">
+      <div class="mode">
+        <h3>料理ごとに進める</h3>
+        <p>料理をタブで切り替えながら、自分のペースで進めます。タイマーは同時にいくつでも動かせます。</p>
+        <button class="btn primary big" data-act="tabs">料理ごとに調理開始</button>
+      </div>
+      <div class="mode">
+        <h3>AIに段取りを組んでもらう</h3>
+        <p>待ち時間を使って1本の手順に組み直し、全部がなるべく同じころに完成するようにします（コンロ${esc(settings.burners)}口${EQUIP.filter(([k]) => settings.equip[k]).length ? '・' + EQUIP.filter(([k]) => settings.equip[k]).map(([, n]) => n).join('・') : ''}）。</p>
+        ${plan
+          ? `<button class="btn accent big" data-act="plan">段取りで調理開始</button><button class="btn ghost" data-act="replan">段取りを作り直す</button>`
+          : `<button class="btn accent big" data-act="makeplan" ${loading ? 'disabled' : ''}>${loading ? '段取りを考えています…' : '段取りを作る（AIを1回使います）'}</button>`}
+      </div>
+    </div>
+    <div id="planArea">${loading ? `<div class="loading">${POT_SVG}段取りを考えています…（20秒ほど）</div>` : plan ? `<h3>段取り</h3>${planHtml(plan, dishes)}` : ''}</div>
+    <h3>まとめ材料（${esc(fmtNum(disp))}人前 × ${dishes.length}品）</h3>
+    <table class="ing"><tbody>${mergedRows(rows.filter((r) => r.kind === 'ing'))}</tbody></table>
+    <h3>調味料</h3>
+    <table class="ing"><tbody>${mergedRows(rows.filter((r) => r.kind === 'seas')) || '<tr><td>なし</td><td></td></tr>'}</tbody></table>
+    <p class="hint">色の印は、その材料を使う料理です。1品だけで調理するときは、一覧から料理名をタップしてください。いちばん長い料理は約${esc(total)}分です。</p>
+    <button class="btn primary big made-all" data-act="made">全部作った！</button>`;
+}
+let planCtrl = null;
+async function makePlan() {
+  const { dishes } = multi;
+  multi.loading = true; renderMulti();
+  planCtrl?.abort(); planCtrl = new AbortController();
+  const equip = EQUIP.filter(([k]) => settings.equip[k]).map(([, n]) => n);
+  const body = dishes.map((d, i) => `料理${i + 1}：${d.recipe.title}\n` + d.recipe.steps.map((st, j) => `  ${j + 1}. ${st.text}${st.timer_sec ? `（${timerLabel(st.timer_sec)}）` : ''}`).join('\n')).join('\n\n');
+  const prompt = `次の${dishes.length}品を1人で同時に作ります。\n【台所の設備】コンロ${settings.burners}口${equip.length ? '、' + equip.join('、') : ''}\n\n${body}\n\n全部の料理がなるべく同じころにできあがるように、作業を1本の手順に組み直してください。\n- 洗う・切る・計量などの下ごしらえは、料理をまたいでまとめてよい。複数の料理にまたがる手順はdishを0にする\n- それ以外の手順は、dishに料理番号（1〜${dishes.length}）を入れる\n- 煮る・焼く・蒸らす・レンジ加熱など待ち時間がある手順はtimer_secに秒数を入れ、待っている間にできる作業をすぐ次に置く。その場合noteに「タイマーを動かしたまま次へ」などと短く書く（なければnull）\n- 同時に使うコンロは${settings.burners}口まで。設備にない器具は使わない\n- 各料理の作業内容は変えず、順番と組み合わせだけを変える。分量は書かない\n- 冷めるとおいしくない料理は最後に仕上げる\n- total_minは全体の目安の分数、overviewは段取りの要点を60字以内で`;
+  const PLAN_SCHEMA = S('OBJECT', {
+    properties: {
+      total_min: S('INTEGER'),
+      overview: S('STRING'),
+      steps: S('ARRAY', { items: S('OBJECT', { properties: { dish: S('INTEGER'), text: S('STRING'), timer_sec: S('INTEGER', { nullable: true }), note: S('STRING', { nullable: true }) }, required: ['dish', 'text', 'timer_sec', 'note'] }) })
+    },
+    required: ['total_min', 'overview', 'steps']
+  });
+  try {
+    const plan0 = await callGemini(prompt, PLAN_SCHEMA, { system: 'あなたは家庭料理の段取りが得意な料理アシスタントです。限られたコンロと時間で、複数の料理を効率よく同時に仕上げる手順を考えます。', temperature: 0.4, signal: planCtrl.signal });
+    if (!multi || multiKey(multi.dishes) !== multiKey(dishes)) return;
+    const plan = plan0;
+    plan.steps = (plan.steps || []).filter((x) => x && x.text).map((x) => ({ ...x, dish: Number.isInteger(x.dish) && x.dish >= 0 && x.dish <= dishes.length ? x.dish : 0 }));
+    if (!plan.steps.length) throw new Error('段取りを作れませんでした。もう一度お試しください。');
+    multi.plan = plan;
+    session.plans ||= {}; session.plans[multiKey(dishes)] = plan; save(K.session, session);
+    multi.loading = false; renderMulti();
+    $('#planArea').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (err) {
+    if (!multi || err.name === 'AbortError') return;
+    multi.loading = false; renderMulti();
+    if (err.name !== 'AbortError') $('#planArea').innerHTML = `<p class="err">${esc(err.message)}</p>`;
+  }
+}
+function onMultiClick(e) {
+  const sv = e.target.closest('[data-mserv]');
+  if (sv) { multi.disp = Math.max(0.5, Math.min(20, multi.disp + Number(sv.dataset.mserv))); renderMulti(); return; }
+  const md = e.target.closest('.multi-dishes li');
+  if (md) {
+    const i = [...md.parentNode.children].indexOf(md);
+    const r = multi.dishes[i].recipe, d = multi.disp;
+    showRecipe(r, d, multi);
+    $('#detail').scrollTop = 0;
+    return;
+  }
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  if (act === 'tabs') openCook({ dishes: multi.dishes, disp: multi.disp, mode: 'tabs' });
+  else if (act === 'plan') openCook({ dishes: multi.dishes, disp: multi.disp, mode: 'plan', plan: multi.plan });
+  else if (act === 'makeplan' || act === 'replan') makePlan();
+  else if (act === 'made') openMade(multi.dishes, multi.disp);
+}
+
 // ---------- 作った！（カレンダー記録） ----------
-function openMade() {
-  $('#madeName').textContent = current.recipe.title;
+let madeDishes = [], madeDisp = 0;
+function openMade(dishes, disp) {
+  madeDishes = dishes; madeDisp = disp;
   $('#madeDate').value = ymd(new Date());
-  $('#madeGood').checked = false;
+  $('#madeList').innerHTML = dishes.map((d, i) => `<div class="made-row"><span class="mt">${d.color && dishes.length > 1 ? dot(d.color) : ''}${esc(d.recipe.title)}</span><label class="check"><input type="checkbox" data-good="${i}"> <span>おいしかった</span></label></div>`).join('');
   $('#madeModal').hidden = false;
   $('#madeSave').focus();
 }
@@ -618,16 +807,19 @@ $('#madeCancel').addEventListener('click', () => { $('#madeModal').hidden = true
 $('#madeModal').addEventListener('click', (e) => { if (e.target.id === 'madeModal') $('#madeModal').hidden = true; });
 $('#madeSave').addEventListener('click', () => {
   const date = $('#madeDate').value || ymd(new Date());
-  const r = current.recipe;
-  hist.push({ id: uid(), date, title: r.title, recipe: r, servings: current.disp, good: $('#madeGood').checked, savedAt: Date.now() });
+  madeDishes.forEach((d, i) => {
+    hist.push({ id: uid(), date, title: d.recipe.title, recipe: d.recipe, servings: madeDisp, good: !!$(`[data-good="${i}"]`)?.checked, savedAt: Date.now() });
+  });
   saveHist();
   $('#madeModal').hidden = true;
   calSel = date; calMonth = parseYmd(date); calMonth.setDate(1);
-  toast(`${date.slice(5).replace('-', '/')} に「${r.title}」を記録しました`);
+  toast(madeDishes.length > 1 ? `${date.slice(5).replace('-', '/')} に${madeDishes.length}品を記録しました` : `${date.slice(5).replace('-', '/')} に「${madeDishes[0].recipe.title}」を記録しました`);
 });
 
 // ---------- 調理モード ----------
-let cookIdx = 0, wakeLock = null, timer = null, audioCtx = null;
+// cook = { dishes:[{recipe,color,idx,done}], disp, mode:'tabs'|'plan', plan, pi, active }
+let cook = null, wakeLock = null, audioCtx = null;
+let timers = [], timerIv = null;
 async function requestWake() {
   try {
     if ('wakeLock' in navigator) {
@@ -639,8 +831,11 @@ async function requestWake() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && !$('#cook').hidden) requestWake();
 });
-function openCook() {
-  cookIdx = 0;
+function openCook(opt) {
+  cook = {
+    dishes: opt.dishes.map((d, i) => ({ recipe: d.recipe, color: d.color || DISH_COLORS[i], idx: 0, done: false })),
+    disp: opt.disp, mode: opt.mode, plan: opt.plan || null, pi: 0, active: 0
+  };
   $('#cook').hidden = false;
   $('#cookIngrList').hidden = true;
   window.history.pushState({ sheet: 'cook' }, '');
@@ -649,35 +844,74 @@ function openCook() {
 }
 function closeCook(fromPop) {
   $('#cook').hidden = true;
-  stopTimer();
+  timers = []; clearInterval(timerIv); timerIv = null;
   try { wakeLock?.release(); } catch {}
   wakeLock = null;
   if (!fromPop) { ignorePop++; window.history.back(); }
 }
-function renderCook() {
-  const r = current.recipe, st = r.steps[cookIdx];
-  $('#cookCount').textContent = `手順 ${cookIdx + 1} / ${r.steps.length}`;
-  $('#cookText').textContent = st.text;
-  $('#cookPrev').disabled = cookIdx === 0;
-  $('#cookNext').textContent = cookIdx === r.steps.length - 1 ? '完成！' : '次へ';
-  const factor = current.disp / (r.servings || current.disp);
-  $('#cookIngrList').innerHTML = [...(r.ingredients || []), ...(r.seasonings || [])]
-    .map((it) => `<div><span>${esc(it.name)}</span><b>${esc(fmtAmount(it, factor))}</b></div>`).join('');
-  renderTimer();
+// 今表示している手順 { text, timer_sec, note, key, label, color, dishTitle }
+function curStep() {
+  if (cook.mode === 'plan') {
+    const st = cook.plan.steps[cook.pi];
+    const d = cook.dishes[st.dish - 1];
+    return { text: st.text, timer_sec: st.timer_sec, note: st.note, key: 'p' + cook.pi, color: d ? d.color : '#8a958d', dishTitle: d ? d.recipe.title : '共通の下ごしらえ', label: `${d ? d.recipe.title : '下ごしらえ'}（段取り${cook.pi + 1}）` };
+  }
+  const d = cook.dishes[cook.active], st = d.recipe.steps[d.idx];
+  return { text: st.text, timer_sec: st.timer_sec, note: null, key: cook.active + '-' + d.idx, color: d.color, dishTitle: d.recipe.title, label: `${d.recipe.title}（手順${d.idx + 1}）` };
 }
-function renderTimer() {
-  const st = current.recipe.steps[cookIdx];
+function renderCook() {
+  const multiDish = cook.dishes.length > 1;
+  const st = curStep();
+  // タブ
+  const tabs = $('#cookTabs');
+  tabs.hidden = !(multiDish && cook.mode === 'tabs');
+  if (!tabs.hidden) {
+    tabs.innerHTML = cook.dishes.map((d, i) => `<button role="tab" class="ctab ${i === cook.active ? 'on' : ''} ${d.done ? 'done' : ''}" style="--dc:${d.color}" data-ctab="${i}" aria-selected="${i === cook.active}">${d.done ? CHECK_SVG : ''}<span>${esc(d.recipe.title)}</span><small>${d.done ? '完成' : `${d.idx + 1}/${d.recipe.steps.length}`}</small></button>`).join('');
+  }
+  // 料理ラベル
+  const lab = $('#cookDish');
+  lab.hidden = !multiDish;
+  lab.textContent = st.dishTitle;
+  lab.style.setProperty('--dc', st.color);
+  $('#cookText').textContent = st.text;
+  $('#cookNote').hidden = !st.note;
+  $('#cookNote').textContent = st.note || '';
+  // 進み具合とボタン
+  let i, n;
+  if (cook.mode === 'plan') { i = cook.pi; n = cook.plan.steps.length; $('#cookCount').textContent = `段取り ${i + 1} / ${n}`; }
+  else { const d = cook.dishes[cook.active]; i = d.idx; n = d.recipe.steps.length; $('#cookCount').textContent = multiDish ? `手順 ${i + 1} / ${n}` : `手順 ${i + 1} / ${n}`; }
+  $('#cookPrev').disabled = i === 0;
+  const last = i === n - 1;
+  const allOthersDone = cook.mode === 'tabs' && cook.dishes.every((d, k) => k === cook.active || d.done);
+  $('#cookNext').textContent = !last ? '次へ' : cook.mode === 'plan' || !multiDish || allOthersDone ? '完成！' : 'この料理は完成';
+  // 材料
+  $('#cookIngrList').innerHTML = multiDish
+    ? mergedIngredients(cook.dishes, cook.disp).map((r) => `<div><span>${r.colors.map(dot).join('')}${esc(r.name)}</span><b>${esc(fmtAmount(r, 1))}</b></div>`).join('')
+    : (() => { const r = cook.dishes[0].recipe, f = cook.disp / (r.servings || cook.disp); return [...(r.ingredients || []), ...(r.seasonings || [])].map((it) => `<div><span>${esc(it.name)}</span><b>${esc(fmtAmount(it, f))}</b></div>`).join(''); })();
+  renderTimers();
+}
+function renderTimers() {
+  if (!cook) return;
+  const now = Date.now();
+  const st = curStep();
+  // 動いているタイマーの一覧
+  $('#cookTimers').innerHTML = timers.map((t) => {
+    const left = Math.ceil((t.end - now) / 1000);
+    return `<div class="tchip ${left <= 0 ? 'ring' : ''}" style="--dc:${t.color}"><span class="tl">${esc(t.label)}</span><b>${left <= 0 ? '時間です！' : fmtTimer(left)}</b><button data-tstop="${t.id}" aria-label="タイマーを止める">×</button></div>`;
+  }).join('');
+  // この手順のタイマー
   const box = $('#cookTimer');
-  if (timer) {
+  const mine = timers.find((t) => t.key === st.key);
+  if (mine) {
+    const left = Math.ceil((mine.end - now) / 1000);
     box.hidden = false;
-    box.classList.toggle('done', timer.left <= 0);
-    $('#timerOut').textContent = fmtTimer(Math.max(0, timer.left));
-    $('#timerBtn').textContent = timer.left <= 0 ? '止める' : `止める${timer.step !== cookIdx ? `（手順${timer.step + 1}）` : ''}`;
+    box.classList.toggle('done', left <= 0);
+    $('#timerOut').textContent = fmtTimer(Math.max(0, left));
+    $('#timerBtn').textContent = '止める';
   } else if (st.timer_sec) {
-    box.hidden = false;
-    box.classList.remove('done');
+    box.hidden = false; box.classList.remove('done');
     $('#timerOut').textContent = fmtTimer(st.timer_sec);
-    $('#timerBtn').textContent = 'タイマー開始';
+    $('#timerBtn').textContent = timers.length ? 'このタイマーも開始' : 'タイマー開始';
   } else box.hidden = true;
 }
 function beep() {
@@ -693,26 +927,59 @@ function beep() {
   } catch {}
   navigator.vibrate?.([300, 150, 300, 150, 300]);
 }
-function stopTimer() { if (timer) clearInterval(timer.iv); timer = null; }
+function tick() {
+  const now = Date.now();
+  for (const t of timers) {
+    const left = Math.ceil((t.end - now) / 1000);
+    if (left <= 0 && !t.rang) { t.rang = true; t.lastBeep = now; beep(); toast(`${t.label}のタイマーが終わりました`); }
+    else if (left <= 0 && now - t.lastBeep > 5000 && left > -60) { t.lastBeep = now; beep(); }
+  }
+  renderTimers();
+  if (!timers.length) { clearInterval(timerIv); timerIv = null; }
+}
+function stopTimerById(id) { timers = timers.filter((t) => t.id !== id); renderTimers(); }
 $('#timerBtn').addEventListener('click', () => {
-  if (timer) { stopTimer(); renderTimer(); return; }
-  const sec = current.recipe.steps[cookIdx].timer_sec;
-  if (!sec) return;
+  const st = curStep();
+  const mine = timers.find((t) => t.key === st.key);
+  if (mine) { stopTimerById(mine.id); return; }
+  if (!st.timer_sec) return;
   try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch {}
-  const end = Date.now() + sec * 1000;
-  timer = { step: cookIdx, left: sec, rang: false };
-  timer.iv = setInterval(() => {
-    timer.left = Math.ceil((end - Date.now()) / 1000);
-    if (timer.left <= 0 && !timer.rang) { timer.rang = true; beep(); toast(`手順${timer.step + 1}のタイマーが終わりました`); }
-    if (timer.left <= 0 && timer.left % 5 === 0 && timer.left > -60) beep();
-    renderTimer();
-  }, 250);
-  renderTimer();
+  timers.push({ id: uid(), key: st.key, label: st.label, color: st.color, end: Date.now() + st.timer_sec * 1000, rang: false, lastBeep: 0 });
+  if (!timerIv) timerIv = setInterval(tick, 250);
+  renderTimers();
 });
-$('#cookPrev').addEventListener('click', () => { if (cookIdx > 0) { cookIdx--; renderCook(); } });
+$('#cookTimers').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-tstop]');
+  if (b) stopTimerById(b.dataset.tstop);
+});
+$('#cookTabs').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-ctab]');
+  if (b) { cook.active = +b.dataset.ctab; renderCook(); }
+});
+function finishCook() {
+  const dishes = cook.dishes, disp = cook.disp;
+  closeCook(false);
+  toast('おつかれさまでした！');
+  setTimeout(() => openMade(dishes, disp), 300);
+}
+$('#cookPrev').addEventListener('click', () => {
+  if (cook.mode === 'plan') { if (cook.pi > 0) cook.pi--; }
+  else { const d = cook.dishes[cook.active]; if (d.idx > 0) { d.idx--; d.done = false; } }
+  renderCook();
+});
 $('#cookNext').addEventListener('click', () => {
-  if (cookIdx < current.recipe.steps.length - 1) { cookIdx++; renderCook(); }
-  else { closeCook(false); toast('おつかれさまでした！'); setTimeout(openMade, 300); }
+  if (cook.mode === 'plan') {
+    if (cook.pi < cook.plan.steps.length - 1) { cook.pi++; renderCook(); } else finishCook();
+    return;
+  }
+  const d = cook.dishes[cook.active];
+  if (d.idx < d.recipe.steps.length - 1) { d.idx++; renderCook(); return; }
+  d.done = true;
+  const next = cook.dishes.findIndex((x) => !x.done);
+  if (next < 0) { finishCook(); return; }
+  toast(`「${d.recipe.title}」ができました`);
+  cook.active = next;
+  renderCook();
 });
 $('#cookClose').addEventListener('click', () => closeCook(false));
 $('#cookIngr').addEventListener('click', () => { $('#cookIngrList').hidden = !$('#cookIngrList').hidden; });

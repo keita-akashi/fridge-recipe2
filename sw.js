@@ -3,7 +3,7 @@
 // ネットにつながっているときは常にサーバーの最新ファイルを使い（ネットワーク優先）、
 // オフラインのときだけ保存しておいたファイルで起動します。
 // そのため、GitHubのファイルを上書きすれば、次に開いたときから新しい版になります。
-const VERSION = 'v1.2.1';
+const VERSION = 'v1.3.0';
 const CACHE = 'fridge-recipe-' + VERSION;
 const FILES = [
   './',
